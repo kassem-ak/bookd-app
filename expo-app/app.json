@@ -3,8 +3,8 @@
     "name": "BOOK'D",
     "slug": "bookd",
     "owner": "akkass",
-    "description": "Book coaches, courts, communities, and partner-store gear in one app.",
-    "githubUrl": "https://github.com/kassem-ak/book-a-sesh-app",
+    "description": "Find sports coaches and training partners, join communities, and chat with people nearby.",
+    "githubUrl": "https://github.com/kassem-ak/bookd-app",
     "scheme": "bookd",
     "version": "1.0.0",
     "runtimeVersion": {

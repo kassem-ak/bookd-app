@@ -2,6 +2,7 @@ import { Feather } from '@expo/vector-icons';
 import React from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { subscribeToMessages, totalUnreadCount } from '../lib/chat';
 import { useStore } from '../state/store';
 import { useTheme } from '../theme';
 
@@ -27,7 +28,22 @@ export function TabBar() {
   const tab = useStore((s) => s.tab);
   const modules = useStore((s) => s.modules);
   const setKey = useStore((s) => s.set);
+  const overlay = useStore((s) => s.overlay);
   const visible = TABS.filter((item) => modules.includes(item.key));
+
+  // Unread chat badge — refreshed on mount, overlay close, and realtime inserts.
+  const [unread, setUnread] = React.useState(0);
+  React.useEffect(() => {
+    let alive = true;
+    const refresh = () => {
+      totalUnreadCount()
+        .then((n) => { if (alive) setUnread(n); })
+        .catch(() => {});
+    };
+    refresh();
+    const unsub = subscribeToMessages(() => refresh());
+    return () => { alive = false; unsub(); };
+  }, [overlay]);
   // Nothing released yet, or the lookup failed: render no tab bar rather than
   // guessing. Guessing here would be guessing in the unsafe direction.
   if (visible.length === 0) return null;
@@ -53,7 +69,14 @@ export function TabBar() {
             accessibilityLabel={item.label}
             style={{ flex: 1, minHeight: 48, alignItems: 'center', justifyContent: 'center', gap: 4 }}
           >
-            <Feather name={item.icon} size={23} color={active ? c.accent : c.txt3} />
+            <View>
+              <Feather name={item.icon} size={23} color={active ? c.accent : c.txt3} />
+              {item.key === 'chat' && unread > 0 && (
+                <View style={{ position: 'absolute', top: -4, right: -10, minWidth: 18, height: 18, borderRadius: 9, backgroundColor: c.accent, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 4 }}>
+                  <Text style={{ fontSize: 10, fontWeight: '700', color: c.ink }}>{unread > 99 ? '99+' : unread}</Text>
+                </View>
+              )}
+            </View>
             <Text numberOfLines={1} style={[t.navLabel, { color: active ? c.accent : c.txt3 }]}>{item.label}</Text>
           </Pressable>
         );

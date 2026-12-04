@@ -5,7 +5,7 @@ import { initials as initialsOf } from '../state/models';
 import { screenImageQuietly, screenQuietly } from './gwin';
 import { PickedAvatar } from './avatars';
 import { removeChatImage, signChatImages, uploadChatImage } from './chatMedia';
-import { ensureAppSession } from './session';
+import { currentAppUserId, ensureAppSession } from './session';
 import { supabase } from './supabase';
 
 export type ConversationSummary = {
@@ -41,25 +41,8 @@ export function isPersistedId(id: string | null | undefined): id is string {
   return Boolean(id && UUID_RE.test(id));
 }
 
-// public.users.id, not auth.users.id. Every RLS predicate compares against
-// current_app_user(), and the client has no SELECT on users.auth_id to resolve
-// it locally, so ask the database. Cached per auth session because it is on the
-// hot path of every read and write below.
-let cachedAppUser: { authId: string; appUserId: string } | null = null;
-
-export async function currentAppUserId() {
-  await ensureAppSession();
-  const { data: session } = await supabase.auth.getSession();
-  const authId = session.session?.user?.id ?? '';
-  if (cachedAppUser && cachedAppUser.authId === authId) return cachedAppUser.appUserId;
-
-  const { data, error } = await supabase.rpc('current_app_user');
-  if (error) throw error;
-  const appUserId = (data ?? '') as string;
-  if (!appUserId) throw new Error('signed-in app user required');
-  cachedAppUser = { authId, appUserId };
-  return appUserId;
-}
+// Re-export so existing consumers that imported from './chat' still resolve.
+export { currentAppUserId } from './session';
 
 // Timestamps arrive as ISO strings; the design shows a terse relative stamp
 // ("2m", "3h", "Yest") rather than a date, so keep the formatting next to the
@@ -288,4 +271,80 @@ export async function startConversation(otherUserId: string): Promise<string> {
   const { data, error } = await supabase.rpc('start_conversation', { p_other: otherUserId });
   if (error) throw error;
   return data as string;
+}
+
+// ---------------------------------------------------------------------------
+// Real-time message subscription
+// ---------------------------------------------------------------------------
+
+type MessageCallback = (conversationId: string) => void;
+
+let activeChannel: ReturnType<typeof supabase.channel> | null = null;
+
+/**
+ * Subscribe to new messages across all conversations the signed-in user
+ * participates in. Calls `onNewMessage(conversationId)` whenever a row
+ * appears in `messages` for one of their threads.
+ *
+ * Returns an unsubscribe function. Only one subscription is active at a time;
+ * calling this again replaces the previous one.
+ */
+export function subscribeToMessages(onNewMessage: MessageCallback): () => void {
+  if (activeChannel) {
+    supabase.removeChannel(activeChannel);
+    activeChannel = null;
+  }
+
+  const channel = supabase
+    .channel('chat-messages')
+    .on<{ conversation_id: string }>(
+      'postgres_changes',
+      { event: 'INSERT', schema: 'public', table: 'messages' },
+      (payload) => {
+        if (payload.new?.conversation_id) {
+          onNewMessage(payload.new.conversation_id);
+        }
+      },
+    )
+    .subscribe();
+
+  activeChannel = channel;
+
+  return () => {
+    supabase.removeChannel(channel);
+    if (activeChannel === channel) activeChannel = null;
+  };
+}
+
+/** Total unread count across all direct conversations. */
+export async function totalUnreadCount(): Promise<number> {
+  const me = await currentAppUserId();
+
+  const { data: mine, error: mineError } = await supabase
+    .from('conversation_participants')
+    .select('conversation_id, last_read_at')
+    .eq('user_id', me);
+  if (mineError) throw mineError;
+
+  const rows = (mine ?? []) as ParticipantRow[];
+  if (rows.length === 0) return 0;
+  const ids = rows.map((r) => r.conversation_id);
+
+  const { data: msgs, error: msgsError, count } = await supabase
+    .from('messages')
+    .select('conversation_id, sender_id, created_at', { count: 'exact', head: false })
+    .in('conversation_id', ids)
+    .neq('sender_id', me)
+    .order('created_at', { ascending: false })
+    .limit(RECENT_MESSAGE_WINDOW);
+  if (msgsError) throw msgsError;
+
+  const readAt = new Map(rows.map((r) => [r.conversation_id, r.last_read_at]));
+  let total = 0;
+  for (const m of (msgs ?? []) as MessageRow[]) {
+    const seen = readAt.get(m.conversation_id);
+    if (seen && new Date(m.created_at) <= new Date(seen)) continue;
+    total++;
+  }
+  return total;
 }

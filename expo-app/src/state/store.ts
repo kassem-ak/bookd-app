@@ -318,6 +318,7 @@ export interface SpotterState {
   booked: boolean;
   /** The booking the last confirmBooking created, so its checkout can be found by id. */
   bookedId: string | null;
+  bookingChange: boolean;
 
   // prefs
   notifSeen: boolean;
@@ -342,6 +343,7 @@ export interface SpotterState {
   shopRegDoneCat: string | null;
   shopRegDoneMeta: string;
   shopOrderDone: boolean;
+  shopDecisions: Record<string, string>;
 
   // communities
   joinedCommunities: string[];

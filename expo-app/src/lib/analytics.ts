@@ -53,6 +53,7 @@ export type AnalyticsEvent =
   | 'partner_session_proposed'
   | 'partner_session_answered'
   | 'certificate_added'
+  | 'password_reset_requested'
   | 'account_deleted'
   | 'render_crash'
   | 'write_failed';

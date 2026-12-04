@@ -4,7 +4,7 @@ import { OverlayHeader, OverlayScaffold } from '../components/Overlay';
 import {
   BrandIcon, BrandName, Button, Field, Icon, Row, SectionHeading, VoltButton,
 } from '../components/ui';
-import { signInEmail, signInWithProvider, signUpEmail, SSO_LABELS, SsoProvider } from '../lib/session';
+import { resetPassword, signInEmail, signInWithProvider, signUpEmail, SSO_LABELS, SsoProvider } from '../lib/session';
 import { analyticsErrorCode, track } from '../lib/analytics';
 import { useTheme } from '../theme';
 
@@ -17,26 +17,30 @@ import { useTheme } from '../theme';
 // sign-ups answered it twice and single-sign-on never answered it at all.
 export function AuthForm({ onDone, initialEmail = '', initialMode = 'in' }: { onDone: () => void; initialEmail?: string; initialMode?: 'in' | 'up' }) {
   const { c, t } = useTheme();
-  const [mode, setMode] = useState<'in' | 'up'>(initialMode);
+  const [mode, setMode] = useState<'in' | 'up' | 'reset'>(initialMode);
   const [name, setName] = useState('');
   const [email, setEmail] = useState(initialEmail);
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmSent, setConfirmSent] = useState(false);
+  const [resetSent, setResetSent] = useState(false);
 
   const canSubmit =
     !busy &&
     email.trim().includes('@') &&
-    password.length >= 6 &&
-    (mode === 'in' || name.trim().length > 1);
+    (mode === 'reset' || (password.length >= 8 &&
+    (mode === 'in' || name.trim().length > 1)));
 
   const submit = async () => {
     if (!canSubmit) return;
     setBusy(true);
     setError(null);
     try {
-      if (mode === 'in') {
+      if (mode === 'reset') {
+        await resetPassword(email.trim());
+        setResetSent(true);
+      } else if (mode === 'in') {
         await signInEmail(email.trim(), password);
         onDone();
       } else {
@@ -74,6 +78,22 @@ export function AuthForm({ onDone, initialEmail = '', initialMode = 'in' }: { on
     }
   };
 
+  if (resetSent) {
+    return (
+      <View style={{ alignItems: 'center', paddingTop: 40 }}>
+        <View style={{ width: 74, height: 74, borderRadius: 999, backgroundColor: c.volt, alignItems: 'center', justifyContent: 'center' }}>
+          <Icon name="mail" size={32} color={c.ink} />
+        </View>
+        <Text style={[t.overlayTitle, { fontSize: 24, color: c.txt, marginTop: 18 }]}>Check your email</Text>
+        <Text style={[t.bodyLg, { color: c.txt2, marginTop: 8, textAlign: 'center' }]}>
+          We sent a password reset link to {email.trim()}. Open it to set a new password, then sign in here.
+        </Text>
+        <Button label="Back to sign in" icon="arrow-left" style={{ marginTop: 18 }}
+          onPress={() => { setResetSent(false); setMode('in'); }} />
+      </View>
+    );
+  }
+
   if (confirmSent) {
     return (
       <View style={{ alignItems: 'center', paddingTop: 40 }}>
@@ -97,24 +117,32 @@ export function AuthForm({ onDone, initialEmail = '', initialMode = 'in' }: { on
           Free for coaches and members. Choose how to sign up — with any of these, your details are filled in for you on the next screen.
         </Text>
       )}
+      {mode === 'reset' && (
+        <Text style={[t.bodySm, { color: c.txt2, marginBottom: 24 }]}>
+          Enter your email and we'll send you a link to reset your password.
+        </Text>
+      )}
       {/* SSO — Facebook, Google, Microsoft and Apple in a 2x2 grid. */}
-      <View style={{ gap: 12 }}>
-        <Row gap={12}>
-          <SsoButton provider="facebook" icon="facebook" onPress={sso} disabled={busy} />
-          <SsoButton provider="google" icon="google" onPress={sso} disabled={busy} />
-        </Row>
-        <Row gap={12}>
-          <SsoButton provider="azure" icon="windows" onPress={sso} disabled={busy} />
-          <SsoButton provider="apple" icon="apple" onPress={sso} disabled={busy} />
-        </Row>
-      </View>
+      {mode !== 'reset' && (
+        <>
+          <View style={{ gap: 12 }}>
+            <Row gap={12}>
+              <SsoButton provider="facebook" icon="facebook" onPress={sso} disabled={busy} />
+              <SsoButton provider="google" icon="google" onPress={sso} disabled={busy} />
+            </Row>
+            <Row gap={12}>
+              <SsoButton provider="azure" icon="windows" onPress={sso} disabled={busy} />
+              <SsoButton provider="apple" icon="apple" onPress={sso} disabled={busy} />
+            </Row>
+          </View>
 
-
-      <Row style={{ marginVertical: 20 }} gap={12}>
-        <View style={{ flex: 1, height: 1, backgroundColor: c.line }} />
-        <Text style={[t.caption, { color: c.txt3 }]}>or with email</Text>
-        <View style={{ flex: 1, height: 1, backgroundColor: c.line }} />
-      </Row>
+          <Row style={{ marginVertical: 20 }} gap={12}>
+            <View style={{ flex: 1, height: 1, backgroundColor: c.line }} />
+            <Text style={[t.caption, { color: c.txt3 }]}>or with email</Text>
+            <View style={{ flex: 1, height: 1, backgroundColor: c.line }} />
+          </Row>
+        </>
+      )}
 
       {mode === 'up' && (
         <>
@@ -125,9 +153,13 @@ export function AuthForm({ onDone, initialEmail = '', initialMode = 'in' }: { on
       )}
       <SectionHeading style={{ marginBottom: 11 }}>Email</SectionHeading>
       <Field value={email} onChange={setEmail} placeholder="you@email.com" keyboardType="email-address" icon="at-sign" />
-      <View style={{ height: 20 }} />
-      <SectionHeading style={{ marginBottom: 11 }}>Password</SectionHeading>
-      <Field value={password} onChange={setPassword} placeholder="6+ characters" secure icon="lock" />
+      {mode !== 'reset' && (
+        <>
+          <View style={{ height: 20 }} />
+          <SectionHeading style={{ marginBottom: 11 }}>Password</SectionHeading>
+          <Field value={password} onChange={setPassword} placeholder="8+ characters" secure icon="lock" />
+        </>
+      )}
 
       {error && (
         <Text accessibilityRole="alert" accessibilityLiveRegion="assertive"
@@ -136,21 +168,31 @@ export function AuthForm({ onDone, initialEmail = '', initialMode = 'in' }: { on
 
       <View style={{ height: 22 }} />
       <VoltButton
-        label={mode === 'in' ? 'Sign in' : 'Create account'}
-        icon={mode === 'in' ? 'log-in' : 'user-plus'}
+        label={mode === 'reset' ? 'Send reset link' : mode === 'in' ? 'Sign in' : 'Create account'}
+        icon={mode === 'reset' ? 'mail' : mode === 'in' ? 'log-in' : 'user-plus'}
         busy={busy}
         busyLabel="Please wait…"
         enabled={canSubmit}
         onPress={submit}
       />
 
+      {mode === 'in' && (
+        <Pressable
+          onPress={() => { setMode('reset'); setError(null); }}
+          accessibilityRole="button"
+          style={{ alignSelf: 'center', marginTop: 14, minHeight: 44, justifyContent: 'center' }}
+        >
+          <Text style={[t.bodySm, { color: c.txt2 }]}>Forgot password?</Text>
+        </Pressable>
+      )}
+
       <Button
-        label={mode === 'in' ? 'New here? Create an account' : 'Already have an account? Sign in'}
-        icon={mode === 'in' ? 'user-plus' : 'log-in'}
-        accessibilityLabel={mode === 'in' ? 'Create an account' : 'Sign in to an existing account'}
+        label={mode === 'reset' ? 'Back to sign in' : mode === 'in' ? 'New here? Create an account' : 'Already have an account? Sign in'}
+        icon={mode === 'reset' ? 'arrow-left' : mode === 'in' ? 'user-plus' : 'log-in'}
+        accessibilityLabel={mode === 'reset' ? 'Back to sign in' : mode === 'in' ? 'Create an account' : 'Sign in to an existing account'}
         enabled={!busy}
         full
-        style={{ marginTop: 18 }}
+        style={{ marginTop: mode === 'in' ? 4 : 18 }}
         onPress={() => {
           setMode(mode === 'in' ? 'up' : 'in');
           setError(null);

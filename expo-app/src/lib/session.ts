@@ -106,6 +106,14 @@ export async function signInEmail(email: string, password: string) {
   track('email_sign_in');
 }
 
+/** Send a password-reset email. Returns true when the email was accepted. */
+export async function resetPassword(email: string): Promise<void> {
+  assertSupabaseConfigured();
+  const { error } = await supabase.auth.resetPasswordForEmail(email);
+  if (error) throw error;
+  track('password_reset_requested');
+}
+
 // Returns true when the project requires email confirmation (no session yet).
 export async function signUpEmail(name: string, email: string, password: string) {
   await bindSignupEmail(email);

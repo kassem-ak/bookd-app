@@ -3,8 +3,6 @@ import { Expense, HistoryEntry } from './models';
 // Static taxonomy and calendar options. Entity lists start empty and come
 // from the server; development fixtures never become production fallbacks.
 
-export const sportNames = ['All', 'Strength', 'Boxing', 'Running', 'Climbing', 'Yoga', 'Calisthenics', 'Music', 'Chess'];
-
 export const shopCategories = ['Running', 'Strength', 'Boxing', 'Yoga', 'Cycling', 'Tennis', 'Other'];
 
 // Suggested session times, offered only to a coach who has not published a

@@ -5,7 +5,7 @@ import { ConfirmButton } from '../components/ItemMenu';
 import { column } from '../components/shell';
 import { BrandMark, Button } from '../components/ui';
 import {
-  AccountState, ensureAppSession, fetchAccountState, NotSignedInError, openAuthLink, signOutUser,
+  AccountState, ensureAppSession, fetchAccountState, NotSignedInError, openAuthLink, signOutUser, takeFreshSignIn,
 } from '../lib/session';
 import { forgetSignedImages } from '../lib/chatMedia';
 import { keep, kept, take } from '../lib/kept';
@@ -105,10 +105,10 @@ export function Root() {
         // Nothing of one account may be there for the next. What somebody typed
         // on the landing page is their own, so signing in clears nothing.
         if (state.authUid) { state.resetAccount(); forgetSignedImages(); }
-        // Not `event`: a session found on the device can announce itself as
-        // SIGNED_IN too. Having first heard that nobody was signed in is what
-        // tells them apart.
-        setJustSignedIn(!state.restoring);
+        // Not `event`, nor the order events came in: a session found on the
+        // device can announce itself as SIGNED_IN too, late on an offline
+        // launch. Only a sign-in this process just made counts.
+        setJustSignedIn(takeFreshSignIn());
         const sought = uid ? take('seek') : null;
         useStore.setState({
           authUid: uid,

@@ -108,9 +108,25 @@ export async function fetchAccountState(): Promise<AccountState> {
 
 // ---- real auth (email/password) -------------------------------------------
 
+// True only while this process is proving who it is: a password typed, an
+// account made, a provider just used. The sign-in listener takes it to skip the
+// biometric lock. Event order cannot tell this apart from a session the device
+// already had (an offline launch reports nobody, then the session once the
+// network is back), so the lock is skipped on this alone.
+let proving = false;
+export function takeFreshSignIn(): boolean {
+  const was = proving;
+  proving = false;
+  return was;
+}
+async function asProof<T>(run: () => Promise<T>): Promise<T> {
+  proving = true;
+  try { return await run(); } finally { proving = false; }
+}
+
 export async function signInEmail(email: string, password: string) {
   await bindSignupEmail(email);
-  const { error } = await supabase.auth.signInWithPassword({ email, password });
+  const { error } = await asProof(() => supabase.auth.signInWithPassword({ email, password }));
   if (error) throw error;
   track('email_sign_in');
 }
@@ -130,7 +146,11 @@ export async function resetPassword(email: string): Promise<void> {
 export async function updatePassword(next: string): Promise<void> {
   const { error } = await supabase.auth.updateUser({ password: next });
   if (error) throw error;
-  await supabase.auth.signOut({ scope: 'others' });
+  // The point of a new password is that the old one stops working everywhere.
+  // A failure here is said, not swallowed.
+  let { error: revokeError } = await supabase.auth.signOut({ scope: 'others' });
+  if (revokeError) ({ error: revokeError } = await supabase.auth.signOut({ scope: 'others' }));
+  if (revokeError) throw new Error('Your password changed, but other devices may still be signed in. Sign out and back in to end them.');
 }
 
 /** Change the password of the signed-in account. The current one is checked
@@ -157,6 +177,7 @@ export async function hasPassword(): Promise<boolean> {
 
 const LINK_EXPIRED = 'That link has expired or was already used.';
 export const SIGN_IN_UNFINISHED = 'Sign-in did not finish. Please try again.';
+const ALREADY_IN = 'You are already signed in. To use a reset link, sign out first.';
 
 const param = (url: string, name: string) => {
   const found = new RegExp(`[?&#]${name}=([^&#]*)`).exec(url)?.[1];
@@ -172,14 +193,19 @@ export async function openAuthLink(url: string): Promise<string | null> {
   const refusal = param(url, 'error_code') ?? param(url, 'error');
   if (refusal) return refusal === 'otp_expired' ? LINK_EXPIRED : SIGN_IN_UNFINISHED;
 
+  // Our emails send only a password reset this way.
   const tokenHash = param(url, 'token_hash');
-  const type = param(url, 'type');
+  if (tokenHash && param(url, 'type') !== 'recovery') return SIGN_IN_UNFINISHED;
   // Only our reset link carries a code here. The one a provider sends back is
   // exchanged by signInWithProvider, and a code works once.
   const code = Platform.OS !== 'web' && url.includes('reset-password') ? param(url, 'code') : null;
   if (!tokenHash && !code) return null;
+  // A reset link signs in as whoever it belongs to. Somebody already in is not
+  // switched to another account by a link they were sent.
+  const { data: current } = await supabase.auth.getSession();
+  if (current.session?.user && !current.session.user.is_anonymous) return ALREADY_IN;
   const { error } = tokenHash
-    ? await supabase.auth.verifyOtp({ token_hash: tokenHash, type: (type ?? 'recovery') as 'recovery' })
+    ? await supabase.auth.verifyOtp({ token_hash: tokenHash, type: 'recovery' })
     : await supabase.auth.exchangeCodeForSession(code as string);
   return error ? LINK_EXPIRED : null;
 }
@@ -197,7 +223,7 @@ export async function signUpEmail(name: string, email: string, password: string)
   const { data: existing } = await supabase.auth.getSession();
   if (existing.session?.user?.is_anonymous) await supabase.auth.signOut({ scope: 'local' });
 
-  const { data, error } = await supabase.auth.signUp({
+  const { data, error } = await asProof(() => supabase.auth.signUp({
     email,
     password,
     // Only the name. Role and interests are no longer chosen before the account
@@ -205,7 +231,7 @@ export async function signUpEmail(name: string, email: string, password: string)
     // default role here would create a member profile on first sign-in and the
     // form would never appear.
     options: { data: { name } },
-  });
+  }));
   if (error) throw error;
   track('email_sign_up', { confirmation_required: !data.session });
   return !data.session;
@@ -305,7 +331,7 @@ export async function signInWithProvider(provider: SsoProvider) {
 
   const code = new URL(result.url).searchParams.get('code');
   if (!code) throw new Error('No auth code in callback');
-  const { error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
+  const { error: exchangeError } = await asProof(() => supabase.auth.exchangeCodeForSession(code));
   if (exchangeError) throw exchangeError;
   return true;
 }

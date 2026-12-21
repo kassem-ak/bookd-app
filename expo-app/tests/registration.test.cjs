@@ -97,7 +97,7 @@ function renderRoot({ registration, failProfile = false, lockOn = false, account
     './history': { restorePlace() {}, useBack() {}, useLinks() {} },
     '../components/ui': { Button: 'Button', BrandMark: 'BrandMark' },
     '../state/store': { useStore, errorMessage: (error) => error.message },
-    '../lib/session': { ensureAppSession: async () => {}, NotSignedInError: Error, fetchAccountState: async () => account, signOutUser: async () => {} },
+    '../lib/session': { onProofSettled: () => () => {}, proofFor: () => 'none', openAuthLink: async () => null, ensureAppSession: async () => {}, NotSignedInError: Error, fetchAccountState: async () => account, signOutUser: async () => {} },
     '../lib/supabase': { assertSupabaseConfigured() {}, supabase: { auth: {
       onAuthStateChange: () => ({ data: { subscription: { unsubscribe() {} } } }),
     } } },

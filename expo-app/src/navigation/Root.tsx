@@ -5,7 +5,7 @@ import { ConfirmButton } from '../components/ItemMenu';
 import { column } from '../components/shell';
 import { BrandMark, Button } from '../components/ui';
 import {
-  AccountState, ensureAppSession, fetchAccountState, NotSignedInError, openAuthLink, signOutUser, takeFreshSignIn,
+  AccountState, ensureAppSession, fetchAccountState, NotSignedInError, onProofSettled, openAuthLink, proofFor, signOutUser,
 } from '../lib/session';
 import { forgetSignedImages } from '../lib/chatMedia';
 import { keep, kept, take } from '../lib/kept';
@@ -82,9 +82,6 @@ export function Root() {
   // What to say on the way in when a link or a provider sent them back without
   // signing them in.
   const [notice, setNotice] = useState<string | null>(null);
-  // Signed in just now, with a password or a provider, rather than by a session
-  // that was already on the device.
-  const [justSignedIn, setJustSignedIn] = useState(false);
   const [account, setAccount] = useState(ACTIVE);
 
   useEffect(() => {
@@ -105,10 +102,6 @@ export function Root() {
         // Nothing of one account may be there for the next. What somebody typed
         // on the landing page is their own, so signing in clears nothing.
         if (state.authUid) { state.resetAccount(); forgetSignedImages(); }
-        // Not `event`, nor the order events came in: a session found on the
-        // device can announce itself as SIGNED_IN too, late on an offline
-        // launch. Only a sign-in this process just made counts.
-        setJustSignedIn(takeFreshSignIn(user?.email));
         const sought = uid ? take('seek') : null;
         useStore.setState({
           authUid: uid,
@@ -139,12 +132,19 @@ export function Root() {
     let active = true;
     setLocked(null);
     if (!authUid) return;
-    // A password just typed, or a provider just used, is the proof the lock
-    // asks for. Asking again made "Sign in another way" lead back to the lock.
-    if (justSignedIn) { setLocked(false); return; }
-    void biometricEnabled(authUid).then((on) => { if (active) setLocked(on); });
-    return () => { active = false; };
-  }, [authUid, justSignedIn]);
+    // A sign-in this process just made is the proof the lock asks for: asking
+    // again made "Sign in another way" lead back to the lock. Only its returned
+    // account counts; while one is finishing, wait for it.
+    const decide = () => {
+      const proof = proofFor(authUid);
+      if (proof === 'pending') return;
+      if (proof === 'proven') { setLocked(false); return; }
+      void biometricEnabled(authUid).then((on) => { if (active) setLocked(on); });
+    };
+    const stop = onProofSettled(decide);
+    decide();
+    return () => { active = false; stop(); };
+  }, [authUid]);
   useLockWhenAway(authUid, () => setLocked(true));
 
   // A different account starts unknown. A retry of the same account does not:

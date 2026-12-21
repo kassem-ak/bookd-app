@@ -108,27 +108,38 @@ export async function fetchAccountState(): Promise<AccountState> {
 
 // ---- real auth (email/password) -------------------------------------------
 
-// True only while this process is proving who it is: a password typed, an
-// account made, a provider just used. The sign-in listener takes it to skip the
-// biometric lock. Event order cannot tell this apart from a session the device
-// already had (an offline launch reports nobody, then the session once the
-// network is back), so the lock is skipped on this alone.
-// A password or a sign-up names its account up front, so the session that
-// arrives must be that one; a provider's code just came back from its browser.
-let proving: string | true | null = null;
-export function takeFreshSignIn(email: string | null | undefined): boolean {
-  const was = proving;
-  proving = null;
-  return was === true || (!!was && !!email && was === email.trim().toLowerCase());
+// A sign-in this process made, with a password, a sign-up or a provider, is
+// the proof the biometric lock asks for. Proof is the user id a call returned
+// on success, never the attempt: while one is in flight the lock waits, and a
+// session that is not the one it returned is checked like any other.
+let provenUid: string | null = null;
+let inFlight = 0;
+const proofWatchers = new Set<() => void>();
+export function proofFor(uid: string): 'proven' | 'pending' | 'none' {
+  if (provenUid === uid) { provenUid = null; return 'proven'; }
+  return inFlight > 0 ? 'pending' : 'none';
 }
-async function asProof<T>(account: string | true, run: () => Promise<T>): Promise<T> {
-  proving = account === true ? true : account.trim().toLowerCase();
-  try { return await run(); } finally { proving = null; }
+export function onProofSettled(watch: () => void): () => void {
+  proofWatchers.add(watch);
+  return () => { proofWatchers.delete(watch); };
+}
+type AuthResult = { data: { session: { user: { id: string } } | null } | null; error: unknown };
+async function asProof<T extends AuthResult>(run: () => Promise<T>): Promise<T> {
+  inFlight += 1;
+  try {
+    const result = await run();
+    const id = result.error ? null : result.data?.session?.user.id ?? null;
+    if (id) provenUid = id;
+    return result;
+  } finally {
+    inFlight -= 1;
+    proofWatchers.forEach((watch) => watch());
+  }
 }
 
 export async function signInEmail(email: string, password: string) {
   await bindSignupEmail(email);
-  const { error } = await asProof(email, () => supabase.auth.signInWithPassword({ email, password }));
+  const { error } = await asProof(() => supabase.auth.signInWithPassword({ email, password }));
   if (error) throw error;
   track('email_sign_in');
 }
@@ -226,7 +237,7 @@ export async function signUpEmail(name: string, email: string, password: string)
   const { data: existing } = await supabase.auth.getSession();
   if (existing.session?.user?.is_anonymous) await supabase.auth.signOut({ scope: 'local' });
 
-  const { data, error } = await asProof(email, () => supabase.auth.signUp({
+  const { data, error } = await asProof(() => supabase.auth.signUp({
     email,
     password,
     // Only the name. Role and interests are no longer chosen before the account
@@ -334,7 +345,7 @@ export async function signInWithProvider(provider: SsoProvider) {
 
   const code = new URL(result.url).searchParams.get('code');
   if (!code) throw new Error('No auth code in callback');
-  const { error: exchangeError } = await asProof(true, () => supabase.auth.exchangeCodeForSession(code));
+  const { error: exchangeError } = await asProof(() => supabase.auth.exchangeCodeForSession(code));
   if (exchangeError) throw exchangeError;
   return true;
 }

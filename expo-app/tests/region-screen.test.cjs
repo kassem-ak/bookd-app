@@ -47,7 +47,7 @@ test('a server region refusal replaces the profile error and offers retry and si
     './history': { restorePlace() {}, useBack() {}, useLinks() {} },
     '../components/ui': { Button: 'Button', BrandMark: 'BrandMark' },
     '../state/store': { useStore, errorMessage: error => error.message },
-    '../lib/session': { ensureAppSession: async () => {}, NotSignedInError: Error, fetchAccountState: async () => ({ state: 'active', until: null }), signOutUser: async () => { signedOut = true; } },
+    '../lib/session': { onProofSettled: () => () => {}, proofFor: () => 'none', openAuthLink: async () => null, ensureAppSession: async () => {}, NotSignedInError: Error, fetchAccountState: async () => ({ state: 'active', until: null }), signOutUser: async () => { signedOut = true; } },
     '../lib/supabase': { assertSupabaseConfigured() {}, supabase: { auth: {
       onAuthStateChange: () => ({ data: { sub: { unsubscribe() {} } } }),
     } } },

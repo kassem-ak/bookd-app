@@ -307,9 +307,12 @@ export function CoachDayViewOverlay() {
                       )}
                       {canDispute(session) && (
                         <Row gap={14} style={{ marginTop: 10, flexWrap: 'wrap' }}>
-                          <Button label="They did not show" icon="user-x" tone="danger" enabled={busyId === null}
-                            accessibilityLabel={`Mark ${session.clientName} absent from the ${timeLabel(session)} session`}
-                            onPress={() => ask('no_show', session)} />
+                          {/* Not an answer to "it did not happen": the server refuses it too. */}
+                          {!session.clientDenied && (
+                            <Button label="They did not show" icon="user-x" tone="danger" enabled={busyId === null}
+                              accessibilityLabel={`Mark ${session.clientName} absent from the ${timeLabel(session)} session`}
+                              onPress={() => ask('no_show', session)} />
+                          )}
                           <Button label="It did not happen" icon="x" enabled={busyId === null}
                             accessibilityLabel={`Say the ${timeLabel(session)} session with ${session.clientName} did not happen`}
                             onPress={() => ask('not_held', session)} />

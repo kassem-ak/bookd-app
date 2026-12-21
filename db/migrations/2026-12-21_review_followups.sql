@@ -6,11 +6,27 @@
 -- 2. A coach could move a session to minutes away and mark the client absent.
 -- 3. A coach could end a pack at any refund, even nothing.
 -- 4. "Suspend author" turned a ban into a suspension and could shorten one.
--- 5. Deleting an account got round a ban, and skipped unanswered sessions.
+-- 5. A suspended admin could lift their own suspension.
+-- 6. Deleting an account got round a ban, and skipped unanswered sessions.
 --
 -- `create or replace` keeps the grants the functions already have.
 
 alter table public.bookings add column if not exists client_denied_at timestamptz;
+
+-- The claim has to bind the coach too: marking the client absent also closes the
+-- session, in the coach's favour, so it is not an answer to "it did not happen".
+create or replace function private.guard_contested_no_show()
+ returns trigger
+ language plpgsql
+ set search_path to 'public'
+as $function$
+begin
+  raise exception 'Your client says this session did not happen, so it cannot be marked as missed. Agree with them, or use Report on their profile.';
+end $function$;
+drop trigger if exists trg_guard_contested_no_show on public.bookings;
+create trigger trg_guard_contested_no_show before update of status on public.bookings
+  for each row when (new.status = 'no_show' and old.status <> 'no_show' and old.client_denied_at is not null)
+  execute function private.guard_contested_no_show();
 
 create or replace function public.session_did_not_happen(p_booking uuid)
  returns void
@@ -172,7 +188,8 @@ declare v_subject uuid; v_type text;
 begin
     if not exists (select 1 from users
                    where id = p_actor and is_admin and deleted_at is null
-                     and account_state <> 'banned') then
+                     and (account_state = 'active'
+                          or (account_state = 'suspended' and suspended_until <= now()))) then
         raise exception 'only an active admin can decide a flag';
     end if;
     if p_verdict = 'suspended' and (p_days is null or p_days < 1 or p_days > 3650) then

@@ -20,7 +20,7 @@ const BOOKING_COLUMNS_BASE =
   'id, coach_id, scheduled_for, slot_label, status, total_cents, coach:users!bookings_coach_id_fkey(name)';
 const BOOKING_COLUMNS_WITH_STAMPS =
   'id, coach_id, scheduled_for, slot_label, status, total_cents, '
-  + 'coach_confirmed_at, client_confirmed_at, coach:users!bookings_coach_id_fkey(name)';
+  + 'coach_confirmed_at, client_confirmed_at, client_denied_at, coach:users!bookings_coach_id_fkey(name)';
 
 // Exactly the live `booking_status` enum — never widen or invent members here.
 export type BookingStatus = 'pending' | 'confirmed' | 'cancelled' | 'completed' | 'no_show';
@@ -50,6 +50,8 @@ export type MyBooking = {
   /** Did the client? A session is only `completed` once both have, because the
    *  coach is the one party who gains by saying it happened. */
   clientConfirmed: boolean;
+  /** The client said it did not happen, and the coach has yet to answer. */
+  clientDenied: boolean;
 };
 
 /** How a past session ended, which is the only thing worth filtering an
@@ -108,6 +110,7 @@ type BookingRow = {
   total_cents: number | null;
   coach_confirmed_at?: string | null;
   client_confirmed_at?: string | null;
+  client_denied_at?: string | null;
   coach?: Related<CoachName>;
 };
 
@@ -190,6 +193,7 @@ function toBooking(row: BookingRow): MyBooking {
     needsAnswer: false,
     coachConfirmed: (row.coach_confirmed_at ?? null) !== null,
     clientConfirmed: (row.client_confirmed_at ?? null) !== null,
+    clientDenied: (row.client_denied_at ?? null) !== null,
   };
 }
 
@@ -222,6 +226,7 @@ function toPartnerBooking(session: PartnerSession): MyBooking {
     needsAnswer: session.status === 'proposed' && !session.mine,
     coachConfirmed: false,
     clientConfirmed: false,
+    clientDenied: false,
   };
 }
 

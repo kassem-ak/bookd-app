@@ -237,7 +237,7 @@ export function BookingsOverlay() {
               try { await confirmFulfilled(b.id); } finally { setConfirmingDone(null); }
             }, 'Could not confirm that session.')
           : undefined}
-        onNotHeld={open && !b.clientConfirmed && !b.coachConfirmed
+        onNotHeld={open && !b.clientConfirmed && !b.coachConfirmed && !b.clientDenied
           ? () => { setSheetError(null); setNotHeld(b); } : undefined} />
     );
   };
@@ -511,8 +511,8 @@ export function BookingsOverlay() {
           visible={Boolean(notHeld)}
           title="It did not happen?"
           body={notHeld
-            ? `The session is called off and ${notHeld.withName.split(' ')[0]} is told. `
-              + 'A pack session goes back to your pack.'
+            ? `${notHeld.withName.split(' ')[0]} is told. A session from a pack, or one paid through BOOK’D, `
+              + 'is called off once they agree. Any other is called off now.'
             : ''}
           confirmLabel="It did not happen"
           confirmIcon="x-circle"
@@ -1094,7 +1094,9 @@ function SessionCard({
           <Text style={[t.caption, { color: c.txt2 }]}>
             {booking.coachConfirmed
               ? `${booking.withName.split(' ')[0]} says this session happened.`
-              : 'Did this session happen?'}
+              : booking.clientDenied
+                ? `You said this did not happen. Waiting on ${booking.withName.split(' ')[0]}.`
+                : 'Did this session happen?'}
           </Text>
           <Button label="It happened" icon="check" tone="primary" height={44}
             busy={busy} busyLabel="Confirming…" enabled={!busy}

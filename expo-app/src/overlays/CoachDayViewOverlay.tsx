@@ -26,6 +26,7 @@ type DaySession = {
   clientName: string;
   coachConfirmed: boolean;
   clientConfirmed: boolean;
+  clientDenied: boolean;
   scheduledFor: string;
   slotLabel: string | null;
   status: BookingStatus;
@@ -62,7 +63,7 @@ async function fetchDay(date: Date): Promise<DaySession[]> {
   const { data, error } = await supabase
     .from('bookings')
     // users exposes only the non-sensitive columns; asking for more is refused.
-    .select('id, scheduled_for, slot_label, status, total_cents, coach_confirmed_at, client_confirmed_at, '
+    .select('id, scheduled_for, slot_label, status, total_cents, coach_confirmed_at, client_confirmed_at, client_denied_at, '
       + 'client:users!bookings_client_id_fkey(name)')
     .eq('coach_id', coachId)
     .gte('scheduled_for', start)
@@ -75,6 +76,7 @@ async function fetchDay(date: Date): Promise<DaySession[]> {
     clientName: firstRelated<{ name?: string | null }>(row.client)?.name ?? 'Deleted account',
     coachConfirmed: Boolean(row.coach_confirmed_at),
     clientConfirmed: Boolean(row.client_confirmed_at),
+    clientDenied: Boolean(row.client_denied_at),
     scheduledFor: row.scheduled_for,
     slotLabel: row.slot_label,
     status: row.status,
@@ -284,6 +286,11 @@ export function CoachDayViewOverlay() {
                       {live(session) && !session.coachConfirmed && session.clientConfirmed && (
                         <Text style={[t.caption, { color: c.txt2, marginTop: 10 }]}>
                           {session.clientName.split(' ')[0]} says this session happened.
+                        </Text>
+                      )}
+                      {live(session) && !session.coachConfirmed && !session.clientConfirmed && session.clientDenied && (
+                        <Text style={[t.caption, { color: c.txt2, marginTop: 10 }]}>
+                          {session.clientName.split(' ')[0]} says this session did not happen.
                         </Text>
                       )}
                       {live(session) && !started(session) && (

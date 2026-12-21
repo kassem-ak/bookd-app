@@ -1,5 +1,6 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
+import { Block, engineFrom, replyFrom, requestFor } from "./engine.ts";
 
 // Gwin, reached from the app.
 //
@@ -81,14 +82,6 @@ const IMAGE_FOLDERS: Record<string, string> = {
   community_messages: "community/",
 };
 
-const MODELS = ["claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5-20251001"];
-const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
-
-// The row is trusted less than the form that wrote it: these values go into an
-// outbound request, so an unexpected one falls back rather than being sent.
-const pick = (value: unknown, allowed: string[], fallback: string) =>
-  typeof value === "string" && allowed.includes(value) ? value : fallback;
-
 /** The operator's instruction, or the one shipped above. A null column means
  *  "use the code's prompt", so a deployment that has never opened the console's
  *  Gwin page still screens against a reviewed instruction. */
@@ -97,79 +90,41 @@ const promptFor = (stored: unknown, shipped: string) =>
 
 class Unavailable extends Error {}
 
-/** What a message to the model can carry: text, or a picture to screen. */
-type Block =
-  | { type: "text"; text: string }
-  | { type: "image"; source: { type: "base64"; media_type: string; data: string } };
-
-/** One request to Anthropic.
- *
- *  `thinking` is adaptive and carries NO budget_tokens: a budget is rejected
- *  with a 400 on this model generation, so sending one would break every call
- *  rather than cap it. Effort rides in output_config, which is where the API
- *  reads it. */
+/** One question to the engine the console chose (see engine.ts). */
 async function ask(
   settings: Record<string, unknown>,
   system: string,
   user: string | Block[],
   maxTokens: number,
 ): Promise<string> {
-  // Trimmed before use, not only before the check. A key pasted into the
-  // secrets screen often carries a trailing space or newline; checking the
-  // trimmed value and then sending the raw one got every call rejected with a
-  // 401 while the key looked configured.
-  const key = Deno.env.get("ANTHROPIC_API_KEY")?.trim();
-  if (!key) {
-    throw new Unavailable("No Anthropic API key is configured, so Gwin cannot run.");
-  }
+  const engine = engineFrom(settings, Deno.env.get("ANTHROPIC_API_KEY"));
+  if (!engine) throw new Unavailable("Gwin has no engine it can call.");
 
+  const { url, init } = requestFor(engine, system, user, maxTokens);
   let response: Response;
   try {
-    response = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": key,
-        "anthropic-version": "2023-06-01",
-      },
-      body: JSON.stringify({
-        model: pick(settings.model, MODELS, "claude-opus-5"),
-        max_tokens: maxTokens,
-        system,
-        thinking: { type: "adaptive" },
-        output_config: { effort: pick(settings.effort, EFFORTS, "high") },
-        messages: [{ role: "user", content: user }],
-      }),
-    });
+    response = await fetch(url, init);
   } catch {
     // Never log the request: it holds the key in a header and whatever was
     // being screened in its body.
-    throw new Unavailable("Gwin could not reach Anthropic.");
+    throw new Unavailable("Gwin could not reach its engine.");
   }
 
   if (!response.ok) {
-    // 401 is not a provider hiccup worth retrying: the key itself is wrong,
-    // revoked, or not an Anthropic key. Said plainly in the log, because the
-    // only other symptom is everything landing under Other.
+    // 401 is not a hiccup worth retrying: the key itself is wrong or revoked.
+    // Said plainly in the log, because the only other symptom is everything
+    // landing under Other.
     if (response.status === 401) {
-      console.error("Gwin: Anthropic rejected the API key (401). Check ANTHROPIC_API_KEY in the function's secrets.");
+      console.error("Gwin: the engine rejected the API key (401). Check the key in the console's Gwin settings.");
     } else {
       console.warn("Gwin request failed", { status: response.status });
     }
-    throw new Unavailable("Gwin could not reach Anthropic.");
+    throw new Unavailable("Gwin could not reach its engine.");
   }
 
-  const message = await response.json();
-  if (message?.stop_reason === "refusal") throw new Unavailable("Gwin declined to answer that.");
-
-  // Content is a list of polymorphic blocks and a thinking block comes first
-  // whenever the model thought, so the type is checked rather than the first
-  // block being assumed to be the answer.
-  const parts = (Array.isArray(message?.content) ? message.content : [])
-    .filter((block: { type?: string }) => block?.type === "text")
-    .map((block: { text?: string }) => block.text ?? "");
-  if (parts.length === 0) throw new Unavailable("Gwin returned no answer.");
-  return parts.join("\n");
+  const reply = replyFrom(engine, await response.json().catch(() => null));
+  if (reply === null) throw new Unavailable("Gwin gave no usable answer.");
+  return reply;
 }
 
 // --- the two actions ---------------------------------------------------------
@@ -281,7 +236,7 @@ async function sweepHeldRequests(
   admin: ReturnType<typeof createClient>,
   settings: Record<string, unknown>,
 ) {
-  if (settings.suggests_sports !== true || !Deno.env.get("ANTHROPIC_API_KEY")?.trim()) return;
+  if (settings.suggests_sports !== true || !engineFrom(settings, Deno.env.get("ANTHROPIC_API_KEY"))) return;
   const { data: held } = await admin
     .from("sport_requests")
     .select("id, name, kind, categorise_attempts")
@@ -316,6 +271,12 @@ Deno.serve(async (req: Request) => {
   const admin = createClient(url, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
     auth: { persistSession: false },
   });
+
+  // Signed in is not enough: a banned account gets nothing, and nobody gets
+  // more than the hourly allowance (db/migrations/2026-12-20_gwin_call_limit.sql).
+  const { data: member, error: limitErr } = await admin.rpc("gwin_begin_call", { p_auth: authId });
+  if (limitErr) return json({ error: limitErr.message }, limitErr.code === "P0001" ? 429 : 500);
+  if (!member) return json({ error: "Sign in first." }, 403);
 
   let body: Record<string, unknown>;
   try {
@@ -352,7 +313,7 @@ Deno.serve(async (req: Request) => {
       // Whether a key is configured at all -- presence only, never the value,
       // the same thing the console's Gwin page reports. A switch that is on
       // with no key behind it does nothing, and the app should know that.
-      engine_ready: Boolean(Deno.env.get("ANTHROPIC_API_KEY")?.trim()),
+      engine_ready: Boolean(engineFrom(settings, Deno.env.get("ANTHROPIC_API_KEY"))),
       moderation_action:
         settings.moderation_action === "hide_and_flag" ? "hide_and_flag" : "flag",
     });
@@ -362,7 +323,8 @@ Deno.serve(async (req: Request) => {
     if (settings.moderates_content !== true) {
       return json({ error: "Content moderation is switched off for Gwin." }, 409);
     }
-    const content = String(body.content ?? "").trim();
+    // Longer than anything the app lets a member write in one field.
+    const content = String(body.content ?? "").trim().slice(0, 4000);
     if (!content) return json({ error: "Nothing to screen." }, 400);
 
     const surface = String(body.subject ?? "");
@@ -427,6 +389,7 @@ Deno.serve(async (req: Request) => {
     }
     const typed = String(body.typed ?? "").trim();
     if (!typed) return json({ error: "Nothing to map." }, 400);
+    if (typed.length > 60) return json({ error: "Keep it under 60 characters." }, 400);
 
     const { data: sports } = await admin
       .from("sports").select("name").eq("approved", true).order("name");
@@ -536,6 +499,7 @@ Deno.serve(async (req: Request) => {
     // simply waits and is retried on the next call to this function.
     const typed = String(body.typed ?? "").trim();
     if (!typed) return json({ error: "Nothing to request." }, 400);
+    if (typed.length > 60) return json({ error: "Keep it under 60 characters." }, 400);
 
     // Filed AS THE CALLER, through the same RPC the request form always used,
     // so requested_by is the member and the existing rules all still apply --

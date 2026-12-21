@@ -108,7 +108,7 @@ export function Root() {
         // Not `event`, nor the order events came in: a session found on the
         // device can announce itself as SIGNED_IN too, late on an offline
         // launch. Only a sign-in this process just made counts.
-        setJustSignedIn(takeFreshSignIn());
+        setJustSignedIn(takeFreshSignIn(user?.email));
         const sought = uid ? take('seek') : null;
         useStore.setState({
           authUid: uid,

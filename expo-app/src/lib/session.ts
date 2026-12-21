@@ -113,20 +113,22 @@ export async function fetchAccountState(): Promise<AccountState> {
 // biometric lock. Event order cannot tell this apart from a session the device
 // already had (an offline launch reports nobody, then the session once the
 // network is back), so the lock is skipped on this alone.
-let proving = false;
-export function takeFreshSignIn(): boolean {
+// A password or a sign-up names its account up front, so the session that
+// arrives must be that one; a provider's code just came back from its browser.
+let proving: string | true | null = null;
+export function takeFreshSignIn(email: string | null | undefined): boolean {
   const was = proving;
-  proving = false;
-  return was;
+  proving = null;
+  return was === true || (!!was && !!email && was === email.trim().toLowerCase());
 }
-async function asProof<T>(run: () => Promise<T>): Promise<T> {
-  proving = true;
-  try { return await run(); } finally { proving = false; }
+async function asProof<T>(account: string | true, run: () => Promise<T>): Promise<T> {
+  proving = account === true ? true : account.trim().toLowerCase();
+  try { return await run(); } finally { proving = null; }
 }
 
 export async function signInEmail(email: string, password: string) {
   await bindSignupEmail(email);
-  const { error } = await asProof(() => supabase.auth.signInWithPassword({ email, password }));
+  const { error } = await asProof(email, () => supabase.auth.signInWithPassword({ email, password }));
   if (error) throw error;
   track('email_sign_in');
 }
@@ -202,7 +204,8 @@ export async function openAuthLink(url: string): Promise<string | null> {
   if (!tokenHash && !code) return null;
   // A reset link signs in as whoever it belongs to. Somebody already in is not
   // switched to another account by a link they were sent.
-  const { data: current } = await supabase.auth.getSession();
+  const { data: current, error: unknown } = await supabase.auth.getSession();
+  if (unknown) return SIGN_IN_UNFINISHED;
   if (current.session?.user && !current.session.user.is_anonymous) return ALREADY_IN;
   const { error } = tokenHash
     ? await supabase.auth.verifyOtp({ token_hash: tokenHash, type: 'recovery' })
@@ -223,7 +226,7 @@ export async function signUpEmail(name: string, email: string, password: string)
   const { data: existing } = await supabase.auth.getSession();
   if (existing.session?.user?.is_anonymous) await supabase.auth.signOut({ scope: 'local' });
 
-  const { data, error } = await asProof(() => supabase.auth.signUp({
+  const { data, error } = await asProof(email, () => supabase.auth.signUp({
     email,
     password,
     // Only the name. Role and interests are no longer chosen before the account
@@ -331,7 +334,7 @@ export async function signInWithProvider(provider: SsoProvider) {
 
   const code = new URL(result.url).searchParams.get('code');
   if (!code) throw new Error('No auth code in callback');
-  const { error: exchangeError } = await asProof(() => supabase.auth.exchangeCodeForSession(code));
+  const { error: exchangeError } = await asProof(true, () => supabase.auth.exchangeCodeForSession(code));
   if (exchangeError) throw exchangeError;
   return true;
 }

@@ -67,6 +67,11 @@ export function normaliseHandle(raw: string | null | undefined): string | null {
   let text = (raw ?? '').trim();
   if (!text) return null;
 
+  // facebook.com/profile.php?id=123 is a profile with no username. The number
+  // works as the handle: facebook.com/123 opens the same page.
+  const numeric = /facebook\.com\/profile\.php\?(?:.*&)?id=(\d+)/i.exec(text);
+  if (numeric) return numeric[1];
+
   // A pasted URL. Query strings are tracking, not identity.
   text = text.split('?')[0].split('#')[0];
   if (/^(https?:)?\/\//i.test(text) || /\b(instagram|facebook|fb|tiktok)\.com\b/i.test(text)) {

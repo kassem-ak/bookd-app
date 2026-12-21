@@ -1,14 +1,12 @@
 import React from 'react';
 import {
   ActivityIndicator,
-  Keyboard,
-  Platform,
   Pressable,
   Text,
   TextInput,
   View,
 } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
 import { analyticsErrorCode, track } from '../lib/analytics';
 import { pickAvatar, PickedAvatar } from '../lib/avatars';
 import { ChatImage, PendingImage } from '../components/ChatImage';
@@ -17,20 +15,22 @@ import { decidePartnerSession } from '../lib/partners';
 import { ConfirmButton } from '../components/ItemMenu';
 import { MissingSubject, OverlayHeader, OverlayScaffold } from '../components/Overlay';
 import {
-  Button, Card, ErrorNote, Icon, MicroBadge, Row, SectionHeading, VoltButton,
+  Button, Card, ErrorNote, Icon, IconButton, MicroBadge, Row, SectionHeading, VoltButton,
 } from '../components/ui';
 import {
   fetchCounterpart,
   fetchMessages,
   isPersistedId,
   markConversationRead,
+  messageTime,
+  mergeMessages,
   sendMessage,
   type ChatMessage,
 } from '../lib/chat';
 import {
   fetchNotifications,
   markAllNotificationsRead,
-  markNotificationRead,
+  openNotification,
   REPORT_REASONS,
   submitReport,
   type AppNotification,
@@ -98,11 +98,15 @@ function EmptyCard({ icon, title, detail }: { icon: 'message-circle' | 'bell'; t
 export function ConversationOverlay() {
   const { c, t } = useTheme();
   const s = useStore();
-  const insets = useSafeAreaInsets();
+
   const conversationId = s.chatId;
   const live = isPersistedId(conversationId);
 
   const [title, setTitle] = React.useState('Conversation');
+  // Who the other person is, for opening their profile from the header.
+  const [otherId, setOtherId] = React.useState<string | null>(null);
+  // Bumped on each send: the thread goes to the end for it.
+  const [sent, setSent] = React.useState(0);
   const [messages, setMessages] = React.useState<ChatMessage[] | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [draft, setDraft] = React.useState('');
@@ -127,6 +131,7 @@ export function ConversationOverlay() {
         ]);
         if (!alive) return;
         setTitle(who.name);
+        setOtherId(who.id);
         setMessages(rows);
         // Opening the thread is what clears the badge; failing to record that
         // must not blank the thread the user came here to read.
@@ -155,8 +160,16 @@ export function ConversationOverlay() {
     const tick = async () => {
       try {
         const rows = await fetchMessages(conversationId);
+        if (!alive) return;
         // Never clobber an optimistic send that has not round-tripped yet.
-        if (alive) setMessages((prev) => (prev && rows.length < prev.length ? prev : rows));
+        let heard = false;
+        setMessages((prev) => {
+          const known = new Set((prev ?? []).map((m) => m.id));
+          heard = rows.some((m) => !m.mine && !known.has(m.id));
+          return mergeMessages(prev, rows);
+        });
+        // Read while open: the badge must not come back on the way out.
+        if (heard) markConversationRead(conversationId).catch(() => {});
       } catch {
         // A failed poll is not worth a banner: the thread on screen is still
         // valid and the next tick retries.
@@ -169,18 +182,6 @@ export function ConversationOverlay() {
     };
   }, [conversationId, live]);
 
-  // OverlayScaffold pins the composer to the bottom edge, which iOS keyboards
-  // cover. Android's resize mode already lifts it, so only iOS needs the shift.
-  const [keyboard, setKeyboard] = React.useState(0);
-  React.useEffect(() => {
-    if (Platform.OS !== 'ios') return;
-    const show = Keyboard.addListener('keyboardWillShow', (e) => setKeyboard(e.endCoordinates.height));
-    const hide = Keyboard.addListener('keyboardWillHide', () => setKeyboard(0));
-    return () => {
-      show.remove();
-      hide.remove();
-    };
-  }, []);
 
   const canSend = live && (draft.trim().length > 0 || image !== null) && !sending;
 
@@ -205,6 +206,7 @@ export function ConversationOverlay() {
       setDraft('');
       setImage(null);
       setMessages((prev) => [...(prev ?? []), saved]);
+      setSent((n) => n + 1);
     } catch (e) {
       track('write_failed', { error_code: analyticsErrorCode(e) });
       s.set('writeError', message(e, 'Message could not be sent.'));
@@ -215,14 +217,20 @@ export function ConversationOverlay() {
 
   return (
     <OverlayScaffold
-      header={<OverlayHeader title={title} onBack={s.closeOverlay} />}
+      stickToEnd
+      endKey={sent}
+      header={(
+        <OverlayHeader title={title} onBack={s.closeOverlay}
+          trailing={otherId ? (
+            <IconButton icon="user" accessibilityLabel={`Open ${title}'s profile`} onPress={() => s.openPerson(otherId)} />
+          ) : undefined} />
+      )}
       bottomBar={
         <View
           style={{
             backgroundColor: c.bg,
             borderTopColor: c.line,
             borderTopWidth: 1,
-            marginBottom: Math.max(keyboard - insets.bottom, 0),
           }}
         >
           {image && <PendingImage uri={image.uri} onRemove={() => setImage(null)} />}
@@ -291,6 +299,7 @@ export function ConversationOverlay() {
                 <ChatImage url={m.imageUrl} hasImage={m.hasImage} label={m.mine ? 'Photo you sent' : `Photo from ${title}`} />
                 {!!m.body && <Text style={[t.body, { color: m.mine ? c.ink : c.soft }]}>{m.body}</Text>}
               </View>
+              <Text style={[t.caption, { color: c.txt3, marginTop: 3, marginHorizontal: 6 }]}>{messageTime(m.createdAt)}</Text>
             </View>
           ))
         )}
@@ -309,6 +318,9 @@ const NOTIF_ICON: Record<NotificationType, 'bell' | 'calendar' | 'users' | 'info
   booking: 'calendar',
   partner_nearby: 'users',
   system: 'bell',
+  follow_activity: 'users',
+  partner_session: 'users',
+  message: 'bell',
 };
 
 export function NotificationsOverlay() {
@@ -373,16 +385,11 @@ export function NotificationsOverlay() {
   const unread = (items ?? []).filter((n) => !n.read).length;
 
   // Mark optimistically: the row is already on screen, and a failed UPDATE only
-  // means the dot returns on the next load rather than losing anything.
-  async function openOne(n: AppNotification) {
-    if (n.read) return;
+  // means the dot returns on the next load rather than losing anything. Then
+  // open what it is about, read or not.
+  function openOne(n: AppNotification) {
     setItems((prev) => (prev ?? []).map((x) => (x.id === n.id ? { ...x, read: true } : x)));
-    try {
-      await markNotificationRead(n.id);
-    } catch (e) {
-      track('write_failed', { error_code: analyticsErrorCode(e) });
-      s.set('writeError', message(e, 'Could not mark that notification read.'));
-    }
+    void openNotification(n);
   }
 
   async function markAll() {
@@ -598,7 +605,7 @@ export function ReportOverlay() {
 
   return (
     <OverlayScaffold
-      header={<OverlayHeader title="Report" onBack={s.closeOverlay} subtitle={subject.name} />}
+      header={<OverlayHeader title="Report" onBack={s.closeOverlay} subtitle={subject.name} dirty={summary.trim() !== ''} />}
       // The free-text box grows as it is typed into, so at the end of the
       // content the submit walked down the screen and off it.
       bottomBar={(

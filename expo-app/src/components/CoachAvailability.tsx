@@ -389,6 +389,8 @@ export function CoachAvailability() {
         >
           <Field value={reason} onChange={setReason} label="Why, optionally"
             placeholder="Competition, holiday, away" />
+          {/* Here as well as above: the sheet covers the other one. */}
+          {error ? <Text accessibilityRole="alert" style={[t.bodySm, { color: c.danger }]}>{error}</Text> : null}
         </DatePickerSheet>
       </>}
     </View>

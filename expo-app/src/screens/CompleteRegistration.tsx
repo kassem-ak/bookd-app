@@ -2,14 +2,17 @@ import React, { useState } from 'react';
 import { Image, ScrollView, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { SportsPicker } from '../components/SportsPicker';
+import { ConfirmButton } from '../components/ItemMenu';
+import { column, KeyboardSafe } from '../components/shell';
 import { Avatar, Button, Field, Row, SectionHeading, VoltButton } from '../components/ui';
 import { completeRegistration, providerLabel, RegistrationPrefill } from '../lib/registration';
 import { signOutUser } from '../lib/session';
 import { analyticsErrorCode, track } from '../lib/analytics';
 import { initials } from '../state/models';
 import { errorMessage, useStore } from '../state/store';
-import { useTheme } from '../theme';
+import { columnWidth, useTheme } from '../theme';
 import { LocationField, RadiusSlider, RolePill } from './AuthLanding';
+import { saveRadius } from '../lib/discover';
 
 // The one registration form, for every way in.
 //
@@ -71,9 +74,11 @@ export function CompleteRegistration({ prefill, onDone }: {
 
   return (
     <View style={{ flex: 1, backgroundColor: c.bg }}>
+      <KeyboardSafe style={column(columnWidth.form)}>
       <ScrollView
         contentContainerStyle={{ paddingTop: insets.top + 26, paddingBottom: insets.bottom + 120, paddingHorizontal: 26, gap: 22 }}
         keyboardShouldPersistTaps="handled"
+        automaticallyAdjustKeyboardInsets
       >
         <View>
           <Text style={[t.bodySm, { color: c.txt2 }]}>Almost there</Text>
@@ -148,11 +153,11 @@ export function CompleteRegistration({ prefill, onDone }: {
 
         <View style={{ gap: 6 }}>
           <SectionHeading>How far you will travel</SectionHeading>
-          <RadiusSlider value={s.searchRadius} onChange={(value) => s.set('searchRadius', value)} />
+          <RadiusSlider value={s.searchRadius} onChange={(value) => { s.set('searchRadius', value); saveRadius(value); }} />
           <Row style={{ justifyContent: 'space-between' }}>
-            <Text style={[t.caption, { color: c.txt2 }]}>1 Km</Text>
-            <Text style={[t.caption, { color: c.accent }]}>{s.searchRadius} Km</Text>
-            <Text style={[t.caption, { color: c.txt2 }]}>100 Km</Text>
+            <Text style={[t.caption, { color: c.txt2 }]}>1 km</Text>
+            <Text style={[t.caption, { color: c.accent }]}>{s.searchRadius} km</Text>
+            <Text style={[t.caption, { color: c.txt2 }]}>100 km</Text>
           </Row>
         </View>
 
@@ -160,7 +165,9 @@ export function CompleteRegistration({ prefill, onDone }: {
 
         {/* An escape hatch: someone who signed in with the wrong account must
             not be trapped on a form they cannot finish. */}
-        <Button label="Not you? Sign out" icon="log-out" onPress={() => void signOutUser()} />
+        <ConfirmButton label="Not you? Sign out" icon="log-out"
+          confirm={{ title: 'Sign out?', body: 'What you typed here is not saved.', confirmLabel: 'Sign out' }}
+          onPress={() => signOutUser().catch((e) => setError(errorMessage(e)))} />
       </ScrollView>
 
       <View style={{
@@ -177,6 +184,7 @@ export function CompleteRegistration({ prefill, onDone }: {
           onPress={() => void finish()}
         />
       </View>
+      </KeyboardSafe>
     </View>
   );
 }

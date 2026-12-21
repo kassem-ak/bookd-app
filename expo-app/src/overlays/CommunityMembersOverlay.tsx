@@ -9,7 +9,7 @@ import {
 } from '../lib/communities';
 import { currentAppUserId } from '../lib/bookings';
 import { analyticsErrorCode, track } from '../lib/analytics';
-import { errorMessage, useStore } from '../state/store';
+import { errorMessage, useOnReturn, useStore } from '../state/store';
 import { initials } from '../state/models';
 import { alpha, spacing, useTheme } from '../theme';
 
@@ -57,6 +57,7 @@ export function CommunityMembersOverlay() {
   }, [communityId]);
 
   useEffect(() => { void load(); }, [load]);
+  useOnReturn(() => void load());
 
   const act = async (userId: string, write: () => Promise<void>) => {
     setBusy(userId);
@@ -70,10 +71,14 @@ export function CommunityMembersOverlay() {
     } finally { setBusy(null); }
   };
 
-  const back = () => s.set('overlay', 'communityProfile');
+  const back = s.closeOverlay;
 
   if (!communityId) {
     return <MissingSubject title="Members" message="No community is open." onBack={s.closeOverlay} />;
+  }
+  // A failed read is not a deleted members: say so and offer another go.
+  if (!loading && !detail && error) {
+    return <MissingSubject title="Members" message={error} onBack={back} onRetry={() => { setLoading(true); void load(); }} />;
   }
   if (!loading && !detail) {
     return <MissingSubject title="Members" message="This community is no longer listed." onBack={back} />;

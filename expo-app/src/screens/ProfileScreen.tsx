@@ -4,7 +4,8 @@ import { Avatar, Card, ConfirmSheet, Icon, IconButton, MicroBadge, Row, SectionH
 import { usePaymentConfig } from '../components/usePaymentConfig';
 import { fetchMyBookings } from '../lib/bookings';
 import { stopCoaching } from '../lib/coaching';
-import { signOutUser } from '../lib/session';
+import { hasPassword, signOutUser } from '../lib/session';
+import { share } from '../lib/links';
 import { biometricAvailable, biometricEnabled, biometricLabel, setBiometric } from '../lib/biometric';
 import { analyticsErrorCode, track } from '../lib/analytics';
 import { initials } from '../state/models';
@@ -39,6 +40,14 @@ export function ProfileScreen() {
   const [canLock, setCanLock] = useState(false);
   const [lockOn, setLockOn] = useState(false);
   const [lockLabel, setLockLabel] = useState('biometrics');
+  // Only an email account has a password to change.
+  const [withPassword, setWithPassword] = useState(false);
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    let active = true;
+    hasPassword().then((has) => { if (active) setWithPassword(has); }).catch(() => {});
+    return () => { active = false; };
+  }, [s.authUid]);
   useEffect(() => {
     let active = true;
     if (!s.authUid) return;
@@ -141,7 +150,7 @@ export function ProfileScreen() {
               {/* Each row carries its own glyph. Without one ToolRow falls
                   back to a chevron, so the list a working coach uses every day
                   was five identical badges with a chevron at each end. */}
-              <ToolRow icon="inbox" title="Appointment requests" body="Review requests · record decisions" onPress={() => s.set('overlay', 'coachRequests')} />
+              <ToolRow icon="users" title="Clients" body="Packages and ratings" onPress={() => s.set('overlay', 'coachRequests')} />
               <ToolRow icon="sun" title="Today's sessions" body="Day view · mark sessions done" onPress={() => s.set('overlay', 'coachDayView')} />
               {/* One row per decision, like the rows either side of them. These
                   were three sections of a single "Coaching settings" page --
@@ -261,7 +270,9 @@ export function ProfileScreen() {
           value={s.isDark}
           onToggle={(v) => s.set('isDark', v)}
         />
-        {canLock && s.authUid && (
+        {/* Kept while it is on, so a lock that can no longer be used can still
+            be switched off. */}
+        {(canLock || lockOn) && s.authUid && (
           <>
             <RowDivider />
             {/* Turning it on asks for an unlock first, so it can never be
@@ -281,6 +292,25 @@ export function ProfileScreen() {
             />
           </>
         )}
+        {withPassword && <>
+          <RowDivider />
+          <GroupRow icon="key" title="Change password" body="You will need your current one"
+            onPress={() => s.openOverlay('changePassword')} />
+        </>}
+        <RowDivider />
+        <GroupRow icon="slash" title="Blocked people"
+          body={s.blockedIds.length ? `${s.blockedIds.length} blocked · unblock here` : 'Nobody blocked'}
+          onPress={() => s.openOverlay('blockedPeople')} />
+        {myId && <>
+          <RowDivider />
+          <GroupRow icon="share-2" title="Share my profile"
+            body={copied ? 'Link copied' : 'Send a link to your profile'}
+            onPress={() => {
+              void share('person', myId, name || "My BOOK'D profile")
+                .then((how) => setCopied(how === 'copied'))
+                .catch((error) => s.set('writeError', errorMessage(error)));
+            }} />
+        </>}
       </Card>
 
       {/* The admin console moved to the web back office. Administration is

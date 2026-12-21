@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Pressable, StyleProp, Text, View, ViewStyle } from 'react-native';
 import { Button, ConfirmSheet, FormSheet, Icon, IconName } from './ui';
 
@@ -62,16 +62,36 @@ export function ItemMenu({
   // "Delete" where their thumb already was.
   const ordered = [...actions].sort((a, b) => Number(!!a.destructive) - Number(!!b.destructive));
 
+  // Run once the menu is gone, because it may open a sheet of its own.
+  const chosen = useRef<SafeItemAction | null>(null);
   const choose = (action: SafeItemAction) => {
     if (action.disabledReason) return;
     if (action.destructive) { setConfirming(action); return; }
+    chosen.current = action;
     onClose();
-    action.onPress();
+  };
+  const closed = () => {
+    setConfirming(null);
+    const action = chosen.current;
+    chosen.current = null;
+    action?.onPress();
   };
 
+  // One sheet that turns into its own confirmation. Two, one closing as the
+  // other opened, is something iOS refuses: the second never appeared.
+  const asking = confirming?.confirm;
   return (
-    <>
-      <FormSheet visible={visible && !confirming} title={title} subtitle={subtitle} onClose={onClose}>
+    <FormSheet visible={visible} title={asking?.title ?? title} subtitle={asking ? undefined : subtitle}
+      onClose={onClose} onClosed={closed}
+      footer={confirming ? (
+        <View style={{ gap: 10 }}>
+          <Button label={asking?.confirmLabel ?? 'Yes'} icon={confirming.icon} tone="danger" full
+            busy={!!busy} busyLabel="Working…"
+            onPress={() => { onClose(); confirming.onPress(); }} />
+          <Button label="Go back" icon="x" full onPress={() => setConfirming(null)} />
+        </View>
+      ) : undefined}>
+      {confirming ? <Text style={[t.bodySm, { color: c.txt2 }]}>{asking?.body}</Text> : (
         <View style={{ gap: 6 }}>
           {ordered.map((action) => {
             const off = !!action.disabledReason || !!busy;
@@ -82,8 +102,8 @@ export function ItemMenu({
                   disabled={off}
                   accessibilityRole="menuitem"
                   accessibilityState={{ disabled: off }}
-                  accessibilityLabel={action.label}
-                  accessibilityHint={action.disabledReason}
+                  // In the label: the browser is never given the hint.
+                  accessibilityLabel={action.disabledReason ? `${action.label}. ${action.disabledReason}` : action.label}
                   style={({ pressed }) => ({
                     flexDirection: 'row', alignItems: 'center', gap: 12,
                     minHeight: TAP, paddingHorizontal: 14, borderRadius: radii.input,
@@ -109,24 +129,8 @@ export function ItemMenu({
             );
           })}
         </View>
-      </FormSheet>
-
-      <ConfirmSheet
-        visible={!!confirming}
-        title={confirming?.confirm?.title ?? ''}
-        body={confirming?.confirm?.body ?? ''}
-        confirmLabel={confirming?.confirm?.confirmLabel ?? 'Yes'}
-        confirmIcon={confirming?.icon}
-        busy={!!busy}
-        onConfirm={() => {
-          const action = confirming;
-          setConfirming(null);
-          onClose();
-          action?.onPress();
-        }}
-        onCancel={() => setConfirming(null)}
-      />
-    </>
+      )}
+    </FormSheet>
   );
 }
 
@@ -197,10 +201,9 @@ export function HoldableItem({
           accessibilityLabel={`More options for ${accessibilityLabel}`}
           hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
           style={morePlacement === 'inline'
-            ? { minHeight: TAP, minWidth: 40, alignItems: 'center', justifyContent: 'center' }
+            ? { minHeight: TAP, minWidth: 44, alignItems: 'center', justifyContent: 'center' }
             : {
-              position: 'absolute', top: 4, right: 4,
-              width: 36, height: 36, borderRadius: 18,
+              position: 'absolute', top: 0, right: 0, width: 44, height: 44,
               alignItems: 'center', justifyContent: 'center',
             }}
         >

@@ -271,9 +271,13 @@ export async function stopCoaching(): Promise<void> {
 
 export async function becomeCoach(headline: string): Promise<void> {
   const { appId } = await realProfileIdentity();
+  // Start from the sport on their member profile, so a new coach shows up in
+  // that sport's filters before they find the subjects screen.
+  const { data: member } = await supabase.from('partner_profiles').select('sport_id').eq('user_id', appId).maybeSingle();
   const { error } = await supabase.from('coach_profiles').insert({
     user_id: appId,
     headline: headline.trim(),
+    sport_id: (member as { sport_id: string | null } | null)?.sport_id ?? null,
   });
   if (error) throw error;
 }

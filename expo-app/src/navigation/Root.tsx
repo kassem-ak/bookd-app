@@ -1,9 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { Text, View } from 'react-native';
+import { Platform, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ConfirmButton } from '../components/ItemMenu';
+import { column } from '../components/shell';
 import { BrandMark, Button } from '../components/ui';
-import { ensureAppSession, signOutUser } from '../lib/session';
+import {
+  AccountState, ensureAppSession, fetchAccountState, NotSignedInError, openAuthLink, signOutUser,
+} from '../lib/session';
+import { forgetSignedImages } from '../lib/chatMedia';
+import { keep, kept, take } from '../lib/kept';
 import { identify } from '../lib/analytics';
 import { fetchCoaches, fetchPartners } from '../lib/queries';
 import { fetchVisibleModules } from '../lib/modules';
@@ -11,19 +16,13 @@ import { fetchGeoStatus } from '../lib/geolock';
 import { applySignupProfile, fetchMyProfile } from '../lib/profiles';
 import { fetchRegistration, RegistrationState } from '../lib/registration';
 import { CompleteRegistration } from '../screens/CompleteRegistration';
-import { BiometricLock } from '../screens/BiometricLock';
+import { BiometricLock, useLockWhenAway } from '../screens/BiometricLock';
+import { NewPassword } from '../screens/NewPassword';
 import { biometricEnabled } from '../lib/biometric';
-
-/** What to assume when registration cannot be checked: open the app. Someone
- *  who has not registered sees an empty profile and the error strip; someone
- *  who has is not locked out by a network blip. */
-const REGISTRATION_UNKNOWN: RegistrationState = {
-  complete: true, prefill: { name: '', email: '', avatarUrl: null, provider: 'email' },
-};
 import { registerPushToken } from '../lib/push';
 import { assertSupabaseConfigured, supabase } from '../lib/supabase';
 import { errorMessage, useStore } from '../state/store';
-import { useTheme } from '../theme';
+import { columnWidth, useTheme } from '../theme';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { AuthLanding } from '../screens/AuthLanding';
 import { ChatScreen } from '../screens/ChatScreen';
@@ -32,9 +31,21 @@ import { MapsScreen } from '../screens/MapsScreen';
 import { CommunityScreen } from '../screens/CommunityScreen';
 import { DiscoverScreen } from '../screens/DiscoverScreen';
 import { ProfileScreen } from '../screens/ProfileScreen';
-import { OverlayRouter } from './OverlayRouter';
+import { restorePlace, useBack, useLinks } from './history';
+import { OverlayStack } from './OverlayRouter';
 import { SheetRouter } from './SheetRouter';
 import { TabBar } from './TabBar';
+
+/** What to assume when registration cannot be checked: open the app. Someone
+ *  who has not registered sees an empty profile and the error strip; someone
+ *  who has is not locked out by a network blip. */
+const REGISTRATION_UNKNOWN: RegistrationState = {
+  complete: true, prefill: { name: '', email: '', avatarUrl: null, provider: 'email' },
+};
+
+const ACTIVE: AccountState = { state: 'active', until: null };
+const suspendedUntil = (iso: string) =>
+  new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' });
 
 // Both dead-end screens below offer the same escape hatch, so they ask the
 // same question -- worded once so the two cannot drift apart.
@@ -48,13 +59,17 @@ const signOut = () => {
   void signOutUser().catch((error) => useStore.getState().set('writeError', errorMessage(error)));
 };
 
+// A link that signs somebody in is being checked. Until it answers, "nobody is
+// signed in" is not news.
+let openingLink = false;
+
 export function Root() {
   assertSupabaseConfigured();
   const { c } = useTheme();
   const insets = useSafeAreaInsets();
   const tab = useStore((s) => s.tab);
-  const overlay = useStore((s) => s.overlay);
   const sheet = useStore((s) => s.sheet);
+  const restoring = useStore((s) => s.restoring);
   const authUid = useStore((s) => s.authUid);
   const profileRevision = useStore((s) => s.profileRevision);
   const [profileError, setProfileError] = useState<string | null>(null);
@@ -62,40 +77,52 @@ export function Root() {
   // method already told us. Null while unknown.
   const [registration, setRegistration] = useState<RegistrationState | null>(null);
   const [profileAttempt, setProfileAttempt] = useState(0);
+  // Came in through a "reset your password" email and has not chosen one yet.
+  const [recovering, setRecovering] = useState(false);
+  // What to say on the way in when a link or a provider sent them back without
+  // signing them in.
+  const [notice, setNotice] = useState<string | null>(null);
+  // Signed in just now, with a password or a provider, rather than by a session
+  // that was already on the device.
+  const [justSignedIn, setJustSignedIn] = useState(false);
+  const [account, setAccount] = useState(ACTIVE);
 
   useEffect(() => {
     ensureAppSession()
-      .catch((error) => console.warn('Supabase session unavailable', error));
+      .catch((error) => { if (!(error instanceof NotSignedInError)) console.warn('Supabase session unavailable', error); });
+    // A refresh in the middle of choosing the new password.
+    if (kept('recovering')) setRecovering(true);
     // Mirror the real (non-anonymous) account into the store for the Profile UI.
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
       const user = session?.user;
       const real = user && !user.is_anonymous;
       const state = useStore.getState();
-      const wasReal = Boolean(state.authUid);
       const uid = real ? user.id : null;
+      if (event === 'PASSWORD_RECOVERY') { keep('recovering', '1'); setRecovering(true); }
+      if (event === 'SIGNED_OUT') { keep('recovering', null); setRecovering(false); }
       if (state.authUid !== uid) {
         identify(null);
-        state.set('authName', real ? (user.user_metadata?.name as string | undefined) ?? null : null);
-        state.set('authAvatarUrl', null);
-        state.set('authUserId', null);
-        state.set('role', 'USER');
-        // Per-account, like the role beside it: the previous account's coaching
-        // screens must not be on offer to the next one.
-        state.set('isCoach', false);
-        state.set('blockedIds', []);
-        state.set('followedIds', []);
-        state.set('overlay', null);
-        state.set('sheet', null);
-        // Everything below is per-account. Leaving it behind showed the new
-        // account the previous one's communities and permissions until the
-        // Community tab happened to rehydrate.
-        state.set('joinedCommunities', []);
-        state.set('joinedSubs', []);
-        state.set('communityRoles', {});
-        state.set('modules', []);
+        // Nothing of one account may be there for the next. What somebody typed
+        // on the landing page is their own, so signing in clears nothing.
+        if (state.authUid) { state.resetAccount(); forgetSignedImages(); }
+        // Not `event`: a session found on the device can announce itself as
+        // SIGNED_IN too. Having first heard that nobody was signed in is what
+        // tells them apart.
+        setJustSignedIn(!state.restoring);
+        const sought = uid ? take('seek') : null;
+        useStore.setState({
+          authUid: uid,
+          authName: real ? (user.user_metadata?.name as string | undefined) ?? null : null,
+          ...(sought ? { authSeek: sought, discSearch: sought } : {}),
+        });
+        if (uid) { setNotice(null); restorePlace(); }
+      }
+      // A code nobody here asked for: the email was opened in another browser.
+      if (event === 'INITIAL_SESSION' && !uid && Platform.OS === 'web' && /[?&]code=/.test(window.location.search)) {
+        setNotice('That link only works in the browser you asked from.');
       }
       state.set('authEmail', real ? user.email ?? null : null);
-      state.set('authUid', uid);
+      if (uid || !openingLink) state.set('restoring', false);
       // Database/auth calls run in the effect below, outside Supabase's auth
       // callback lock. Awaiting them here can deadlock the SSO round-trip.
     });
@@ -103,27 +130,35 @@ export function Root() {
   }, []);
 
   // Whether the owner has to unlock with Face ID or a fingerprint before the
-  // app shows. Null while that is being read from the device; true once per
-  // launch until they do. Checked per account: turning it on is a choice for
-  // your account on this phone, not for every account that signs in on it.
+  // app shows. Null while that is being read from the device; true until they
+  // do, at launch and again after a while away. Checked per account: turning it
+  // on is a choice for your account on this phone, not for every account that
+  // signs in on it.
   const [locked, setLocked] = useState<boolean | null>(null);
   useEffect(() => {
     let active = true;
     setLocked(null);
     if (!authUid) return;
+    // A password just typed, or a provider just used, is the proof the lock
+    // asks for. Asking again made "Sign in another way" lead back to the lock.
+    if (justSignedIn) { setLocked(false); return; }
     void biometricEnabled(authUid).then((on) => { if (active) setLocked(on); });
     return () => { active = false; };
-  }, [authUid]);
+  }, [authUid, justSignedIn]);
+  useLockWhenAway(authUid, () => setLocked(true));
 
   // A different account starts unknown. A retry of the same account does not:
   // resetting there would blank the screen between finishing the form and
   // the app appearing.
-  useEffect(() => { setRegistration(null); }, [authUid]);
+  useEffect(() => { setRegistration(null); setAccount(ACTIVE); }, [authUid]);
 
   useEffect(() => {
     let active = true;
     setProfileError(null);
     if (!authUid) return;
+    // Asked beside everything else, and answered before anything is drawn: to a
+    // suspended account every other answer comes back empty or refused.
+    const standing = fetchAccountState().catch(() => ACTIVE);
     void (async () => {
       const applied = await applySignupProfile(authUid);
       if (!active) return;
@@ -131,14 +166,16 @@ export function Root() {
       // the app opens rather than trapping someone on a blank screen -- an
       // unregistered account is visibly empty there and the error is shown.
       const known = await fetchRegistration().catch(() => null);
+      const found = await standing;
       if (!active) return;
+      setAccount(found);
       setRegistration(known ?? REGISTRATION_UNKNOWN);
       if (applied) {
         const state = useStore.getState();
         state.set('signupIntent', null);
         state.set('signupSports', []);
         state.set('profileRevision', state.profileRevision + 1);
-        state.set('overlay', 'editProfile');
+        state.openOverlay('editProfile');
       }
       const profile = await fetchMyProfile();
       if (!active) return;
@@ -157,8 +194,10 @@ export function Root() {
       // Never awaited into the error path above: a declined permission prompt
       // is a choice, not a failure of the profile load.
       void registerPushToken(profile.id);
-    })().catch((error) => {
+    })().catch(async (error) => {
+      const found = await standing;
       if (!active) return;
+      setAccount(found);
       setProfileError(errorMessage(error));
       // Never leave the app blank because setup failed: open it, with the error
       // strip and its retry, exactly as it behaved before registration existed.
@@ -216,21 +255,61 @@ export function Root() {
       if (!keys.includes(state.tab) && state.tab !== 'profile') {
         state.set('tab', keys[0] ?? '');
       }
-      setModulesLoaded(true);
-    });
+    }).catch(() => {
+      // Whatever the last answer allowed still stands. Saving a profile on a
+      // bad connection used to take every tab away.
+    }).finally(() => { if (active) setModulesLoaded(true); });
     return () => { active = false; };
   }, [admitted, authUid, profileRevision, moduleAttempt]);
+
+  // Nobody signed in is known at once; what an account may open takes a moment.
+  const known = !restoring && (!authUid || modulesLoaded);
+  const suspended = account.state !== 'active';
+  useBack(known, Boolean(authUid) && (locked !== false || suspended || recovering));
+  useLinks(known && admitted, (url) => {
+    openingLink = /[?&#]token_hash=/.test(url);
+    void openAuthLink(url).then((problem) => {
+      if (!problem) return;
+      // Already in: an old link is worth a word, not a trip to the landing page.
+      if (useStore.getState().authUid) useStore.getState().set('writeError', problem);
+      else setNotice(problem);
+    }).catch((error) => setNotice(errorMessage(error))).finally(() => {
+      if (!openingLink) return;
+      openingLink = false;
+      useStore.getState().set('restoring', false);
+    });
+  });
   const released = (key: string) => tab === key && modules.includes(key);
 
   // Landing gate. There is no guest tier: nothing in the app renders until a
   // registered account is signed in.
-  if (!authUid) return <AuthLanding />;
+  if (restoring && !authUid) return <View style={{ flex: 1, backgroundColor: c.bg }} />;
+  if (!authUid) return <AuthLanding notice={notice} />;
+
+  // Before everything: it is what they opened the email for.
+  if (recovering) return <NewPassword onDone={() => { keep('recovering', null); setRecovering(false); }} />;
 
   // Locked comes before everything else that is signed in, the registration
   // form included: whoever is holding the phone has not yet shown they are the
   // account's owner, so nothing of the account is theirs to see.
   if (locked === null) return <View style={{ flex: 1, backgroundColor: c.bg }} />;
   if (locked) return <BiometricLock onUnlocked={() => setLocked(false)} />;
+
+  if (suspended) return (
+    <View style={{ flex: 1, backgroundColor: c.bg, alignItems: 'center', justifyContent: 'center', padding: 28 }}>
+      <BrandMark size={44} />
+      <Text accessibilityRole="header" style={{ color: c.txt, fontSize: 22, textAlign: 'center', marginTop: 18, marginBottom: 12 }}>
+        {account.state === 'banned' ? 'Your account is banned'
+          : account.until ? `Your account is suspended until ${suspendedUntil(account.until)}` : 'Your account is suspended'}
+      </Text>
+      <Text style={{ color: c.txt3, textAlign: 'center', marginBottom: 20 }}>
+        {account.state === 'banned' ? 'You cannot use BOOK’D with this account.'
+          : `You cannot book, post or message${account.until ? ' until then' : ' for now'}.`}
+      </Text>
+      <ConfirmButton label="Sign out" icon="log-out" confirm={SIGN_OUT_CONFIRM} onPress={signOut} />
+      <ErrorBanner />
+    </View>
+  );
 
   // Signed in, not yet registered: the one form every method lands on. Before
   // the region check would be friendlier, but a blocked region could not use
@@ -286,7 +365,9 @@ export function Root() {
 
   return (
     <View style={{ flex: 1, backgroundColor: c.bg }}>
-      <View style={{ flex: 1, paddingTop: insets.top }}>
+      <OverlayStack>
+      {/* The map is the one page that is better for a wide window. */}
+      <View style={[{ flex: 1, paddingTop: insets.top }, tab !== 'maps' && column(columnWidth.list)]}>
         {profileError && <View style={{ padding: 12, gap: 10, alignItems: 'flex-start', backgroundColor: c.surface }}>
           <Text style={{ color: c.danger }}>Profile setup could not finish: {profileError}</Text>
           <Button label="Try again" icon="refresh-cw" tone="danger"
@@ -329,30 +410,10 @@ export function Root() {
           </View>
         )}
       </View>
-      {/* Hidden from assistive tech while an overlay is up.
-          An overlay covers the screen, but the tab bar underneath stayed in
-          the accessibility tree: a screen reader could reach and activate
-          Discover or Chat through a sheet that was visually on top of them,
-          switching the screen behind without dismissing anything. Sighted
-          users cannot do this, which is exactly why it went unnoticed. */}
-      <View
-        // Three props because each platform honours a different one, and
-        // getting only the first two was the bug: `accessibilityElementsHidden`
-        // is iOS, `importantForAccessibility` is Android, and neither reaches
-        // react-native-web -- where this was actually caught.
-        aria-hidden={!!overlay}
-        accessibilityElementsHidden={!!overlay}
-        importantForAccessibility={overlay ? 'no-hide-descendants' : 'auto'}
-        // `display: none` would unmount the bar's layout and make the screen
-        // behind reflow every time a sheet opens; this only hides it from the
-        // reader, which is the actual defect.
-        pointerEvents={overlay ? 'none' : 'auto'}
-      >
-        <TabBar />
-      </View>
-      {overlay ? <OverlayRouter id={overlay} /> : null}
+      <TabBar />
+      </OverlayStack>
       {/* handoff v2: bottom sheets sit above overlays */}
-      {sheet ? <SheetRouter id={sheet} /> : null}
+      <SheetRouter id={sheet} />
       <ErrorBanner />
     </View>
   );

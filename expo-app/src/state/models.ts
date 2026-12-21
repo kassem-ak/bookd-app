@@ -27,7 +27,8 @@ export interface Person {
 export const initials = (name: string) =>
   name
     .split(' ')
-    .map((w) => w[0])
+    // The first letter or digit of each word: `w[0]` split an emoji in half.
+    .map((w) => w.match(/[\p{L}\p{N}]/u)?.[0])
     .filter(Boolean)
     .slice(0, 2)
     .join('')

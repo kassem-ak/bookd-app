@@ -30,7 +30,7 @@ export function PartnerSessionOverlay() {
 
   // Hooks first: Root replaces the people list on refresh, so `p` can vanish
   // while this overlay is open.
-  if (!p) return <MissingSubject title="Train together" message="This person is no longer available." onBack={s.backToPerson} />;
+  if (!p) return <MissingSubject title="Train together" message="This person is no longer available." onBack={s.closeOverlay} />;
 
   const day = days[dayIndex] ?? days[0];
   const chosenSlot = slot && day?.slots.includes(slot) ? slot : day?.slots[0] ?? null;
@@ -78,7 +78,7 @@ export function PartnerSessionOverlay() {
 
   return (
     <OverlayScaffold
-      header={<OverlayHeader title="Train together" subtitle={p.name} onBack={s.backToPerson} />}
+      header={<OverlayHeader title="Train together" subtitle={p.name} onBack={s.closeOverlay} />}
       bottomBar={
         <View style={{ backgroundColor: c.bg, borderTopColor: c.line, borderTopWidth: 1, padding: 16 }}>
           <Text style={[t.caption, { color: c.txt3, marginBottom: 12 }]}>

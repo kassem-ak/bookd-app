@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import { Animated, NativeScrollEvent, NativeSyntheticEvent, Pressable } from 'react-native';
+import { useReduceMotion } from './shell';
 import { Icon } from './ui';
 import { motion, radii, useTheme } from '../theme';
 
@@ -52,6 +53,7 @@ export function ScrollAwareFab({
   label?: string;
 }) {
   const { c } = useTheme();
+  const reduce = useReduceMotion();
   // tabs that do not hide the FAB pass no anim; fall back to a static value
   const fallback = useRef(new Animated.Value(1)).current;
   const value = anim ?? fallback;
@@ -64,7 +66,7 @@ export function ScrollAwareFab({
         right: 18,
         bottom: 18,
         opacity: value,
-        transform: [
+        transform: reduce ? [] : [
           { translateY: value.interpolate({ inputRange: [0, 1], outputRange: [motion.fabTravel, 0] }) },
         ],
       }}
@@ -73,14 +75,15 @@ export function ScrollAwareFab({
         onPress={onPress}
         accessibilityRole="button"
         accessibilityLabel={label}
-        style={{
+        style={({ pressed }) => ({
+          opacity: pressed ? 0.85 : 1,
           width: 52,
           height: 52,
           borderRadius: radii.avatar, // prototype: 17px rounded square
           backgroundColor: c.volt,
           alignItems: 'center',
           justifyContent: 'center',
-        }}
+        })}
       >
         <Icon name={icon} size={22} color={c.ink} />
       </Pressable>

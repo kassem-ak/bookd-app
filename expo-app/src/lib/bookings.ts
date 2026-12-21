@@ -6,7 +6,7 @@
 // this "My bookings".
 import { decidePartnerSession, fetchPartnerSessions, PartnerSession } from './partners';
 import {
-  fulfilmentSchemaReady, isMissingColumn, isMissingTable, markFulfilmentSchemaMissing,
+  fulfilmentSchemaReady, isMissingColumn, isMissingFunction, isMissingTable, markFulfilmentSchemaMissing,
   markRatingsSchemaMissing, ratingsSchemaReady,
 } from './schema';
 import { currentAppUserId, ensureAppSession } from './session';
@@ -126,7 +126,7 @@ type BalanceRow = {
 export { currentAppUserId } from './session';
 
 const STATUS_LABEL: Record<BookingStatus, string> = {
-  pending: 'Pending',
+  pending: 'Awaiting payment', // pending only ever waits on a payment
   confirmed: 'Confirmed',
   cancelled: 'Cancelled',
   completed: 'Completed',
@@ -399,6 +399,31 @@ export async function confirmFulfilled(bookingId: string): Promise<void> {
   if (error) throw error;
 }
 
+// The client can reach a database a few minutes older than itself, between a
+// release and its migration. A function that is not there yet gets a sentence,
+// not a code.
+export const NEEDS_UPDATE = 'This needs the latest update. Try again in a few minutes.';
+
+async function callNew(fn: string, args: Record<string, unknown>): Promise<void> {
+  await ensureAppSession();
+  const { error } = await supabase.rpc(fn, args);
+  if (error && isMissingFunction(error)) throw new Error(NEEDS_UPDATE);
+  if (error) throw error;
+}
+
+/** Either side says a past session did not take place. With nobody having
+ *  confirmed it, it is cancelled and a pack session comes back; the server
+ *  refuses once the other side has said it happened. */
+export function sessionDidNotHappen(bookingId: string): Promise<void> {
+  return callNew('session_did_not_happen', { p_booking: bookingId });
+}
+
+/** Move an upcoming session. `at` is the Beirut instant for `label`; the
+ *  server checks the coach's hours and both diaries as it would a booking. */
+export function rescheduleSession(bookingId: string, at: string, label: string): Promise<void> {
+  return callNew('reschedule_session', { p_booking: bookingId, p_at: at, p_label: label });
+}
+
 export async function cancelSession(booking: MyBooking): Promise<void> {
   if (booking.kind === 'partner') {
     await decidePartnerSession(booking.id, booking.needsAnswer ? 'declined' : 'cancelled');
@@ -438,10 +463,20 @@ export async function fetchMyPackageBalances(): Promise<PackageBalance[]> {
  * rather than a lie on screen.
  */
 export async function cancelBooking(bookingId: string): Promise<BookingStatus> {
+  return closeBooking(bookingId, 'cancelled');
+}
+
+/** The coach's answer to a client who never came. The server allows it only
+ *  after the start and only while neither side has said it happened. */
+export async function markNoShow(bookingId: string): Promise<BookingStatus> {
+  return closeBooking(bookingId, 'no_show');
+}
+
+async function closeBooking(bookingId: string, status: 'cancelled' | 'no_show'): Promise<BookingStatus> {
   await ensureAppSession();
   const { data, error } = await supabase
     .from('bookings')
-    .update({ status: 'cancelled' })
+    .update({ status })
     .eq('id', bookingId)
     .select('id, status')
     .single();

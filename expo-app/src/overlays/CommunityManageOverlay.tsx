@@ -166,14 +166,19 @@ export function CommunityManageOverlay() {
 
   const pickPicture = (then: (picked: PickedAvatar) => Promise<void>) =>
     void (async () => {
-      // A cancelled picker is not an error and must not raise one at the user.
-      const picked = await pickAvatar().catch(() => null);
+      // Cancelling returns null; a picture that is too big throws, and says so.
+      let picked: PickedAvatar | null = null;
+      try { picked = await pickAvatar({ quality: 0.7 }); } catch (e) { setError(errorMessage(e)); return; }
       if (!picked) return;
       await then(picked);
     })();
 
   if (!communityId) {
     return <MissingSubject title="Community" message="No community is open." onBack={s.closeOverlay} />;
+  }
+  // A failed read is not a deleted community: say so and offer another go.
+  if (!loading && !detail && error) {
+    return <MissingSubject title="Community" message={error} onBack={s.closeOverlay} onRetry={() => { setLoading(true); void load(); }} />;
   }
   if (!loading && !detail) {
     return <MissingSubject title="Community" message="This community is no longer listed." onBack={s.closeOverlay} />;
@@ -200,6 +205,7 @@ export function CommunityManageOverlay() {
       header={<OverlayHeader
         title="Community settings"
         subtitle={admin ? 'You are an admin' : 'You are a moderator'}
+        dirty={dirty}
         onBack={() => { if (!busy) s.closeOverlay(); }}
       />}
       bottomBar={admin ? (
@@ -249,12 +255,9 @@ export function CommunityManageOverlay() {
             setDeleting(false);
             // The store keeps its own copy of the list, so the deleted
             // community stayed on screen after the server had removed it --
-            // which reads as the delete having failed.
+            // which reads as the delete having failed. It also closes every
+            // screen about the community, this one included.
             s.forgetCommunity(communityId);
-            // Nothing to come back to: the screen behind this one is a
-            // community that no longer exists.
-            s.set('overlay', null);
-            s.set('communityId', '');
           } catch (e) {
             track('write_failed', { error_code: analyticsErrorCode(e) });
             setError(errorMessage(e));

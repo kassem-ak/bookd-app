@@ -54,6 +54,8 @@ export async function uploadChatImage(room: ChatRoom, picked: PickedAvatar): Pro
 // seconds, and each poll asked storage to sign the whole page again.
 const cache = new Map<string, { url: string; until: number }>();
 const REUSE_UNTIL_MS = (SIGNED_FOR_SECONDS - 10 * 60) * 1000;
+/** On sign-out: the links open the pictures for whoever holds them. */
+export const forgetSignedImages = () => cache.clear();
 
 /** Signed URLs for a thread's images, in one request. A path that cannot be
  *  signed -- removed, or the reader has left -- is simply absent from the map,

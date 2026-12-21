@@ -1,7 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { AccessibilityInfo, Animated, Easing, Text, View, useWindowDimensions } from 'react-native';
+import React, { useEffect, useRef } from 'react';
+import { Animated, Easing, Text, View, useWindowDimensions } from 'react-native';
 import Svg, { Circle, Path, Rect } from 'react-native-svg';
 import { loader } from '../theme/colors';
+import { useReduceMotion } from './shell';
 
 // The BOOKD loading animation, from the design handoff.
 //
@@ -43,6 +44,7 @@ function useIntro(delay: number, duration: number, enabled: boolean) {
   const value = useRef(new Animated.Value(enabled ? 0 : 1)).current;
   useEffect(() => {
     if (!enabled) return undefined;
+    value.setValue(0);
     const run = Animated.timing(value, {
       toValue: 1, duration, delay, easing: EASE, useNativeDriver: true,
     });
@@ -78,7 +80,7 @@ function useLoop(delay: number, duration: number, easing: (v: number) => number,
 
 export function BookdLoader({
   theme,
-  label = 'Shelving your books',
+  label = 'Getting things ready',
   showWordmark = true,
   done = false,
   onExited,
@@ -98,16 +100,7 @@ export function BookdLoader({
 
   // Under reduced motion the icon is shown finished and only the progress bar
   // moves -- the one part that says "still working" rather than decorating.
-  const [still, setStill] = useState(false);
-  useEffect(() => {
-    let live = true;
-    AccessibilityInfo.isReduceMotionEnabled()
-      .then((on) => { if (live) setStill(on); })
-      .catch(() => {});
-    const sub = AccessibilityInfo.addEventListener('reduceMotionChanged', (on) => setStill(on));
-    return () => { live = false; sub.remove(); };
-  }, []);
-  const moving = !still;
+  const moving = !useReduceMotion();
 
   const tile = useIntro(0, 800, moving);
   const ring = useIntro(100, 780, moving);
@@ -118,14 +111,17 @@ export function BookdLoader({
 
   // The fade is the only part that runs on readiness rather than on a clock.
   const exit = useRef(new Animated.Value(1)).current;
+  // Through a ref: a new function on a re-render must not restart the fade.
+  const exited = useRef(onExited);
+  exited.current = onExited;
   useEffect(() => {
     if (!done) return undefined;
     const run = Animated.timing(exit, {
       toValue: 0, duration: 250, easing: EXIT_EASE, useNativeDriver: true,
     });
-    run.start(({ finished }) => { if (finished) onExited?.(); });
+    run.start(({ finished }) => { if (finished) exited.current?.(); });
     return () => run.stop();
-  }, [done, exit, onExited]);
+  }, [done, exit]);
 
   const layer = { position: 'absolute' as const, width: size, height: size };
 
@@ -253,6 +249,7 @@ function Letter({ letter, delay, color, moving }: {
   const rise = useRef(new Animated.Value(moving ? 0 : 1)).current;
   useEffect(() => {
     if (!moving) return undefined;
+    rise.setValue(0);
     const run = Animated.timing(rise, {
       toValue: 1, duration: 500, delay, easing: RISE_EASE, useNativeDriver: true,
     });

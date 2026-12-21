@@ -76,15 +76,11 @@ function harness({ os = 'android', permission = { granted: false, canAskAgain: t
 test('a granted device registers its token against the signed-in account', async () => {
   const h = harness({ permission: { granted: true, canAskAgain: false } });
   assert.equal(await h.module.registerPushToken(ME), true);
-  const write = h.calls.find((c) => c.method === 'POST' && c.path.endsWith('/push_tokens'));
-  assert.ok(write, 'expected an upsert');
-  const row = Array.isArray(write.body) ? write.body[0] : write.body;
-  assert.equal(row.token, TOKEN);
-  assert.equal(row.user_id, ME);
-  assert.equal(row.platform, 'android');
-  // Keyed on the token, so the same phone signing in as someone else moves the
-  // row rather than leaving the old account's notifications pointed here.
-  assert.match(write.prefer, /resolution=merge-duplicates/);
+  const write = h.calls.find((c) => c.method === 'POST' && c.path.endsWith('/rpc/register_push_token'));
+  assert.ok(write, 'expected the register_push_token call');
+  // The server takes the account from the session, so the token moves to
+  // whoever registers it, even off a row the previous account owned.
+  assert.deepEqual(write.body, { p_token: TOKEN, p_platform: 'android' });
 });
 
 test('Android gets a channel, because without one it delivers nothing', async () => {

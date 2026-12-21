@@ -82,7 +82,7 @@ export function CircleOverlay() {
               busyLabel="Saving…"
               confirm={{
                 title: `Stop following ${person.name}?`,
-                body: 'Their sessions and events stop showing up in your feed. You can follow them again any time.',
+                body: 'You will not be told when they add an event. You can follow them again any time.',
                 confirmLabel: 'Stop following',
               }}
               onPress={() => void s.toggleFollow(person.id)}

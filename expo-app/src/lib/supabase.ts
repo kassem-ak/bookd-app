@@ -1,7 +1,7 @@
 import 'react-native-url-polyfill/auto';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createClient } from '@supabase/supabase-js';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 
 // Values come from env (EXPO_PUBLIC_* are inlined at build time).
 // Set them in expo-app/.env (see .env.example). The anon key is publishable
@@ -33,3 +33,12 @@ export const supabase = url && anon ? createClient(url, anon, {
 }) : new Proxy({} as ReturnType<typeof createClient>, {
   get() { assertSupabaseConfigured(); },
 });
+
+// A phone stops timers in the background, so the token can expire unnoticed and
+// the first request after coming back fails. Browsers are handled by the client.
+if (isSupabaseConfigured && Platform.OS !== 'web') {
+  AppState.addEventListener('change', (state) => {
+    if (state === 'active') void supabase.auth.startAutoRefresh();
+    else void supabase.auth.stopAutoRefresh();
+  });
+}

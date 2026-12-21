@@ -3,15 +3,17 @@ import { analyticsErrorCode, track } from '../lib/analytics';
 import { Modal, Pressable, Text, View } from 'react-native';
 import { OverlayHeader, OverlayScaffold } from '../components/Overlay';
 import {
-  Avatar, Button, Card, ErrorNote, Icon, MicroBadge, Note, Row, SectionHeading,
+  Avatar, Button, Card, ConfirmSheet, ErrorNote, Icon, MicroBadge, Note, Row, SectionHeading,
 } from '../components/ui';
+import { RescheduleSheet } from '../components/RescheduleSheet';
 import {
-  BookingStatus, bookingStatusLabel, confirmFulfilled, currentAppUserId, formatCents,
+  BookingStatus, bookingStatusLabel, cancelBooking, confirmFulfilled, currentAppUserId, formatCents,
+  markNoShow, sessionDidNotHappen,
 } from '../lib/bookings';
 import { ensureAppSession } from '../lib/session';
 import { supabase } from '../lib/supabase';
 import { initials } from '../state/models';
-import { useStore } from '../state/store';
+import { errorMessage, useStore } from '../state/store';
 import { alpha, useTheme } from '../theme';
 
 // The signed-in coach's own day, read from `bookings` (policy `book_party_read`
@@ -20,7 +22,10 @@ import { alpha, useTheme } from '../theme';
 
 type DaySession = {
   id: string;
+  coachId: string;
   clientName: string;
+  coachConfirmed: boolean;
+  clientConfirmed: boolean;
   scheduledFor: string;
   slotLabel: string | null;
   status: BookingStatus;
@@ -57,7 +62,8 @@ async function fetchDay(date: Date): Promise<DaySession[]> {
   const { data, error } = await supabase
     .from('bookings')
     // users exposes only the non-sensitive columns; asking for more is refused.
-    .select('id, scheduled_for, slot_label, status, total_cents, client:users!bookings_client_id_fkey(name)')
+    .select('id, scheduled_for, slot_label, status, total_cents, coach_confirmed_at, client_confirmed_at, '
+      + 'client:users!bookings_client_id_fkey(name)')
     .eq('coach_id', coachId)
     .gte('scheduled_for', start)
     .lt('scheduled_for', end)
@@ -65,7 +71,10 @@ async function fetchDay(date: Date): Promise<DaySession[]> {
   if (error) throw error;
   return ((data ?? []) as any[]).map((row) => ({
     id: row.id,
+    coachId,
     clientName: firstRelated<{ name?: string | null }>(row.client)?.name ?? 'Deleted account',
+    coachConfirmed: Boolean(row.coach_confirmed_at),
+    clientConfirmed: Boolean(row.client_confirmed_at),
     scheduledFor: row.scheduled_for,
     slotLabel: row.slot_label,
     status: row.status,
@@ -85,10 +94,35 @@ async function fetchDay(date: Date): Promise<DaySession[]> {
 // server moves the session to completed only once the client has stamped
 // theirs too.
 
-// Only a session that has actually started and is still live can be closed out.
+const started = (session: DaySession) => new Date(session.scheduledFor).getTime() <= Date.now();
+const live = (session: DaySession) => session.status === 'pending' || session.status === 'confirmed';
+// The server leaves the session `confirmed` until the client answers too, so
+// the coach's own stamp is what says there is nothing left to tap.
 const canComplete = (session: DaySession) =>
-  (session.status === 'pending' || session.status === 'confirmed') &&
-  new Date(session.scheduledFor).getTime() <= Date.now();
+  session.status === 'confirmed' && !session.coachConfirmed && started(session);
+// After the start, and only while nobody has said it happened.
+const canDispute = (session: DaySession) =>
+  live(session) && started(session) && !session.coachConfirmed && !session.clientConfirmed;
+
+type Closing = { kind: 'cancel' | 'no_show' | 'not_held'; session: DaySession };
+
+const CLOSING = {
+  cancel: {
+    title: 'Cancel this session?',
+    body: (name: string) => `${name} is told it is off. A pack session goes back to their pack.`,
+    confirm: 'Cancel the session', working: 'Cancelling…',
+  },
+  no_show: {
+    title: 'They did not show?',
+    body: (name: string) => `${name} is told you marked them absent. The session still counts.`,
+    confirm: 'They did not show', working: 'Saving…',
+  },
+  not_held: {
+    title: 'It did not happen?',
+    body: (name: string) => `The session is called off without blame and ${name} is told. A pack session goes back to their pack.`,
+    confirm: 'It did not happen', working: 'Saving…',
+  },
+} as const;
 
 export function CoachDayViewOverlay() {
   const { c, t } = useTheme();
@@ -100,6 +134,9 @@ export function CoachDayViewOverlay() {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmSession, setConfirmSession] = useState<DaySession | null>(null);
+  const [closing, setClosing] = useState<Closing | null>(null);
+  const [closeError, setCloseError] = useState<string | null>(null);
+  const [moving, setMoving] = useState<DaySession | null>(null);
   const loadId = useRef(0);
 
   const isToday = selectedDate.toDateString() === new Date().toDateString();
@@ -121,7 +158,7 @@ export function CoachDayViewOverlay() {
     } catch (e) {
       if (requestId !== loadId.current) return;
       setSessions([]);
-      setError(e instanceof Error ? e.message : 'Could not load sessions for this day.');
+      setError(errorMessage(e) || 'Could not load sessions for this day.');
     } finally {
       if (requestId === loadId.current) setLoading(false);
     }
@@ -142,12 +179,32 @@ export function CoachDayViewOverlay() {
       await load();
     } catch (e) {
       track('write_failed', { error_code: analyticsErrorCode(e) });
-      setActionError(e instanceof Error ? e.message : 'Could not close out that session.');
+      setActionError(errorMessage(e) || 'Could not close out that session.');
     } finally {
       setBusyId(null);
       setConfirmSession(null);
     }
   };
+
+  const close = async ({ kind, session }: Closing) => {
+    if (busyId) return;
+    setBusyId(session.id);
+    setCloseError(null);
+    try {
+      if (kind === 'cancel') await cancelBooking(session.id);
+      else if (kind === 'no_show') await markNoShow(session.id);
+      else await sessionDidNotHappen(session.id);
+      setClosing(null);
+      await load();
+    } catch (e) {
+      track('write_failed', { error_code: analyticsErrorCode(e) });
+      setCloseError(errorMessage(e) || 'Could not change that session.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+  const ask = (kind: Closing['kind'], session: DaySession) => { setCloseError(null); setClosing({ kind, session }); };
+  const words = closing ? CLOSING[closing.kind] : null;
 
   return (
     <OverlayScaffold header={<OverlayHeader title="My day" onBack={s.closeOverlay} />}>
@@ -219,6 +276,38 @@ export function CoachDayViewOverlay() {
                           onPress={() => setConfirmSession(session)}
                         />
                       )}
+                      {session.status === 'confirmed' && session.coachConfirmed && (
+                        <Text style={[t.caption, { color: c.txt3, marginTop: 10 }]}>
+                          You said this happened. Waiting on {session.clientName.split(' ')[0]}.
+                        </Text>
+                      )}
+                      {live(session) && !session.coachConfirmed && session.clientConfirmed && (
+                        <Text style={[t.caption, { color: c.txt2, marginTop: 10 }]}>
+                          {session.clientName.split(' ')[0]} says this session happened.
+                        </Text>
+                      )}
+                      {live(session) && !started(session) && (
+                        <Row gap={14} style={{ marginTop: 10, flexWrap: 'wrap' }}>
+                          {session.status === 'confirmed' && (
+                            <Button label="Move" icon="calendar" enabled={busyId === null}
+                              accessibilityLabel={`Move the ${timeLabel(session)} session with ${session.clientName}`}
+                              onPress={() => setMoving(session)} />
+                          )}
+                          <Button label="Cancel session" icon="x" tone="danger" enabled={busyId === null}
+                            accessibilityLabel={`Cancel the ${timeLabel(session)} session with ${session.clientName}`}
+                            onPress={() => ask('cancel', session)} />
+                        </Row>
+                      )}
+                      {canDispute(session) && (
+                        <Row gap={14} style={{ marginTop: 10, flexWrap: 'wrap' }}>
+                          <Button label="They did not show" icon="user-x" tone="danger" enabled={busyId === null}
+                            accessibilityLabel={`Mark ${session.clientName} absent from the ${timeLabel(session)} session`}
+                            onPress={() => ask('no_show', session)} />
+                          <Button label="It did not happen" icon="x" enabled={busyId === null}
+                            accessibilityLabel={`Say the ${timeLabel(session)} session with ${session.clientName} did not happen`}
+                            onPress={() => ask('not_held', session)} />
+                        </Row>
+                      )}
                     </Card>
                   );
                 })
@@ -254,6 +343,24 @@ export function CoachDayViewOverlay() {
           )}
         </View>
       </Modal>
+      <ConfirmSheet
+        visible={closing !== null}
+        title={words?.title ?? ''}
+        body={closing && words ? words.body(closing.session.clientName.split(' ')[0]) : ''}
+        confirmLabel={words?.confirm ?? ''}
+        confirmIcon="x-circle"
+        cancelLabel="Go back"
+        busy={busyId !== null}
+        busyLabel={words?.working}
+        error={closeError}
+        onCancel={() => { if (!busyId) setClosing(null); }}
+        onConfirm={() => { if (closing) void close(closing); }}
+      />
+      <RescheduleSheet
+        session={moving && { id: moving.id, coachId: moving.coachId, scheduledFor: moving.scheduledFor, withName: moving.clientName }}
+        onClose={() => setMoving(null)}
+        onDone={() => { setMoving(null); void load(); }}
+      />
     </OverlayScaffold>
   );
 }

@@ -8,6 +8,7 @@ import {
   Note, Row, SectionHeading, Segmented, VoltButton,
 } from '../components/ui';
 import { RefundNegotiation } from '../components/RefundNegotiation';
+import { RescheduleSheet } from '../components/RescheduleSheet';
 import {
   BookingStatus,
   MyBooking,
@@ -31,6 +32,7 @@ import {
   formatSessionWhen,
   PastOutcome,
   SessionRating,
+  sessionDidNotHappen,
 } from '../lib/bookings';
 import { dateKey as dayKey, monthCells, MONTH_NAMES } from '../lib/calendarGrid';
 import {
@@ -41,7 +43,7 @@ import {
 import { usePaymentConfig } from '../components/usePaymentConfig';
 import { paymentsOn } from '../lib/payments';
 import { initials } from '../state/models';
-import { errorMessage, useStore } from '../state/store';
+import { errorMessage, useOnReturn, useStore } from '../state/store';
 import { alpha, useTheme } from '../theme';
 
 const EMPTY: MyBookings = { upcoming: [], past: [] };
@@ -87,9 +89,17 @@ export function BookingsOverlay() {
   // What a free cancel actually returned, as the server worked it out.
   const [refundNote, setRefundNote] = useState<string | null>(null);
   const [view, setView] = useState<'list' | 'calendar'>('list');
+  // A write started from a sheet reports inside that sheet: the screen behind
+  // it is covered, and a second tap must not send twice.
+  const [sheetBusy, setSheetBusy] = useState(false);
+  const [sheetError, setSheetError] = useState<string | null>(null);
+  const [notHeld, setNotHeld] = useState<MyBooking | null>(null);
+  const [moving, setMoving] = useState<MyBooking | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  // 'quietly' leaves the list on screen while it is read again, so coming back
+  // to it does not lose the place.
+  const load = useCallback(async (how?: 'quietly') => {
+    if (how !== 'quietly') setLoading(true);
     setError(null);
     try {
       const [mine, balances, packs, requests] = await Promise.all([
@@ -128,17 +138,18 @@ export function BookingsOverlay() {
       setCancels(new Map());
       setPrices(new Map());
       setRatings([]);
-      setError(e instanceof Error ? e.message : 'Could not load your bookings.');
+      setError(errorMessage(e) || 'Could not load your bookings.');
     } finally {
       setLoading(false);
     }
   }, []);
 
-  // The overlay is unmounted by the router when it closes, so a single load on
-  // mount is the whole lifecycle; every write below re-runs it.
+  // Once on opening, and again on coming back from a screen opened over this
+  // one; every write below re-runs it.
   useEffect(() => {
     void load();
   }, [load]);
+  useOnReturn(() => void load('quietly'));
 
   const onAccept = async (booking: MyBooking) => {
     setCancellingId(booking.id);
@@ -148,7 +159,7 @@ export function BookingsOverlay() {
       await load();
     } catch (e) {
       track('write_failed', { error_code: analyticsErrorCode(e) });
-      setActionError(e instanceof Error ? e.message : 'Could not accept that session.');
+      setActionError(errorMessage(e) || 'Could not accept that session.');
     } finally {
       setCancellingId(null);
     }
@@ -164,7 +175,23 @@ export function BookingsOverlay() {
       await load();
     } catch (e) {
       track('write_failed', { error_code: analyticsErrorCode(e) });
-      setActionError(e instanceof Error ? e.message : fallback);
+      setActionError(errorMessage(e) || fallback);
+    }
+  };
+
+  const runSheet = async (write: () => Promise<void>, fallback: string) => {
+    if (sheetBusy) return;
+    setSheetBusy(true);
+    setSheetError(null);
+    setRefundNote(null);
+    try {
+      await write();
+      await load('quietly');
+    } catch (e) {
+      track('write_failed', { error_code: analyticsErrorCode(e) });
+      setSheetError(errorMessage(e) || fallback);
+    } finally {
+      setSheetBusy(false);
     }
   };
 
@@ -177,13 +204,43 @@ export function BookingsOverlay() {
       await load();
     } catch (e) {
       track('write_failed', { error_code: analyticsErrorCode(e) });
-      setActionError(e instanceof Error ? e.message : 'Could not cancel that session.');
+      setActionError(errorMessage(e) || 'Could not cancel that session.');
     } finally {
       setCancellingId(null);
     }
   };
 
   const hasSessions = bookings.upcoming.length > 0 || bookings.past.length > 0;
+  // Over, but nobody has closed it yet: both sides have to answer.
+  const unsettled = bookings.past.filter((b) => awaitsConfirmation(b));
+  const history = bookings.past.filter((b) => !awaitsConfirmation(b));
+
+  // One card for both views, so the calendar offers what the list offers.
+  const card = (b: MyBooking) => {
+    const ahead = bookings.upcoming.includes(b);
+    const open = unsettled.includes(b);
+    return (
+      <SessionCard key={b.id} booking={b}
+        confirming={confirmingId === b.id}
+        busy={cancellingId === b.id || confirmingDone === b.id}
+        onAskCancel={ahead ? () => { setActionError(null); setConfirmingId(b.id); } : undefined}
+        onKeep={() => setConfirmingId(null)}
+        onConfirmCancel={() => onCancel(b)}
+        onAccept={ahead ? () => onAccept(b) : undefined}
+        onMove={ahead && b.kind === 'coach' && b.status === 'confirmed'
+          ? () => { setActionError(null); setMoving(b); } : undefined}
+        ratings={ahead || open ? undefined : ratings.filter((r) => r.sessionId === b.id)}
+        onOpen={ahead || open ? undefined : () => setOpened(b)}
+        onConfirmDone={open && !b.clientConfirmed
+          ? () => void run(async () => {
+              setConfirmingDone(b.id);
+              try { await confirmFulfilled(b.id); } finally { setConfirmingDone(null); }
+            }, 'Could not confirm that session.')
+          : undefined}
+        onNotHeld={open && !b.clientConfirmed && !b.coachConfirmed
+          ? () => { setSheetError(null); setNotHeld(b); } : undefined} />
+    );
+  };
 
   return (
     <OverlayScaffold header={<OverlayHeader title="My bookings" onBack={s.closeOverlay} />}>
@@ -214,14 +271,7 @@ export function BookingsOverlay() {
         )}
 
         {!loading && !error && view === 'calendar' && (
-          <MonthCalendar
-            sessions={[...bookings.upcoming, ...bookings.past]}
-            confirmingId={confirmingId}
-            cancellingId={cancellingId}
-            onCancel={(b) => { setActionError(null); setConfirmingId(b.id); }}
-            onKeep={() => setConfirmingId(null)}
-            onConfirmCancel={(b) => void cancelSession(b)}
-          />
+          <MonthCalendar sessions={[...bookings.upcoming, ...bookings.past]} renderCard={card} />
         )}
 
         {!loading && !error && view === 'list' && (() => {
@@ -264,6 +314,7 @@ export function BookingsOverlay() {
                         onAskCancel={pack.remaining > 0 && (!request || settled)
                           ? () => {
                             setActionError(null);
+                            setSheetError(null);
                             if (hasFulfilledSession(pack)) { setReason(''); setAsking(pack); }
                             else setGivingBack(pack);
                           } : undefined}
@@ -295,39 +346,33 @@ export function BookingsOverlay() {
               {bookings.upcoming.length === 0 ? (
                 <Note>{hasSessions ? 'Nothing coming up.' : 'No sessions booked yet'}</Note>
               ) : (
-                bookings.upcoming.map((b) => (
-                  <SessionCard
-                    key={b.id}
-                    booking={b}
-                    confirming={confirmingId === b.id}
-                    busy={cancellingId === b.id}
-                    onAskCancel={() => {
-                      setActionError(null);
-                      setConfirmingId(b.id);
-                    }}
-                    onKeep={() => setConfirmingId(null)}
-                    onConfirmCancel={() => onCancel(b)}
-                    onAccept={() => onAccept(b)}
-                  />
-                ))
+                bookings.upcoming.map(card)
               )}
             </View>
 
-            {(bookings.past.length > 0 || cancelledPacks.length > 0) && (() => {
+            {/* Always open: a session nobody answers for never completes. */}
+            {unsettled.length > 0 && (
+              <>
+                <SectionHeading style={{ marginTop: 22, marginBottom: 11 }}>Did these happen?</SectionHeading>
+                <View style={{ gap: 10 }}>{unsettled.map(card)}</View>
+              </>
+            )}
+
+            {(history.length > 0 || cancelledPacks.length > 0) && (() => {
               // Everything that is over, whether it happened or was called off.
-              const counts = bookings.past.reduce((acc, b) => {
+              const counts = history.reduce((acc, b) => {
                 const key = pastOutcome(b);
                 acc[key] = (acc[key] ?? 0) + 1;
                 return acc;
               }, {} as Record<PastOutcome, number>);
               const shown = outcome === 'all'
-                ? bookings.past
-                : bookings.past.filter((b) => pastOutcome(b) === outcome);
+                ? history
+                : history.filter((b) => pastOutcome(b) === outcome);
               // A cancelled pack is one of the cancelled things, so it counts
               // where somebody would look for it rather than in a group of its
               // own that they would have to know to check.
               const cancelledCount = (counts.cancelled ?? 0) + cancelledPacks.length;
-              const total = bookings.past.length + cancelledPacks.length;
+              const total = history.length + cancelledPacks.length;
               const filters: { key: PastOutcome | 'all'; label: string }[] = [
                 { key: 'all', label: `All ${total}` },
                 ...(counts.completed ? [{ key: 'completed' as const, label: `Completed ${counts.completed}` }] : []),
@@ -344,13 +389,13 @@ export function BookingsOverlay() {
                     onPress={() => setShowPast((open) => !open)}
                     accessibilityRole="button"
                     accessibilityState={{ expanded: showPast }}
-                    accessibilityLabel={`Past appointments, ${total}`}
+                    accessibilityLabel={`Past sessions, ${total}`}
                     accessibilityHint={showPast ? 'Hides your history' : 'Shows your history'}
                     style={{ minHeight: 48, marginTop: 22, justifyContent: 'center' }}
                   >
                     <Row style={{ alignItems: 'center', justifyContent: 'space-between' }}>
                       <Row gap={8} style={{ alignItems: 'center' }}>
-                        <SectionHeading>Past appointments</SectionHeading>
+                        <SectionHeading>Past sessions</SectionHeading>
                         <Text style={[t.caption, { color: c.txt3 }]}>{total}</Text>
                       </Row>
                       <Icon name={showPast ? 'chevron-up' : 'chevron-down'} size={20} color={c.txt3} />
@@ -365,7 +410,7 @@ export function BookingsOverlay() {
                       contentContainerStyle={{ gap: 8, paddingRight: 8, paddingBottom: 11 }}>
                       {filters.map((f) => (
                         <Chip key={f.key} label={f.label} active={outcome === f.key}
-                          accessibilityLabel={`Show ${f.label.toLowerCase()} appointments`}
+                          accessibilityLabel={`Show ${f.label.toLowerCase()} sessions`}
                           onPress={() => setOutcome(f.key)} />
                       ))}
                     </ScrollView>
@@ -380,18 +425,7 @@ export function BookingsOverlay() {
                     ))}
                     {shown.length === 0 && !(showPacks && cancelledPacks.length > 0) ? (
                       <Note>Nothing in this part of your history.</Note>
-                    ) : shown.map((b) => (
-                      <SessionCard key={b.id} booking={b}
-                        busy={confirmingDone === b.id}
-                        ratings={ratings.filter((r) => r.sessionId === b.id)}
-                        onOpen={() => setOpened(b)}
-                        onConfirmDone={awaitsConfirmation(b)
-                          ? () => void run(async () => {
-                              setConfirmingDone(b.id);
-                              try { await confirmFulfilled(b.id); } finally { setConfirmingDone(null); }
-                            }, 'Could not confirm that session.')
-                          : undefined} />
-                    ))}
+                    ) : shown.map(card)}
                   </View>
                   )}
                 </>
@@ -421,13 +455,14 @@ export function BookingsOverlay() {
           confirmLabel="Cancel the package"
           confirmIcon="x-circle"
           cancelLabel="Keep it"
-          busy={cancellingId === givingBack?.packageId}
+          busy={sheetBusy}
           busyLabel="Cancelling…"
-          onCancel={() => setGivingBack(null)}
+          error={sheetError}
+          onCancel={() => { if (!sheetBusy) setGivingBack(null); }}
           onConfirm={() => {
             const pack = givingBack;
             if (!pack) return;
-            void run(async () => {
+            void runSheet(async () => {
               const { refundCents, moved } = await cancelUnusedPackage(pack.coachId, pack.packageId);
               setRefundNote(moved && refundCents > 0
                 ? `${formatCents(refundCents)} is on its way back to the card or Whish account that paid.` : null);
@@ -441,13 +476,14 @@ export function BookingsOverlay() {
           visible={Boolean(asking)}
           title="Request cancellation"
           subtitle={asking ? `${asking.remaining} of ${asking.total} sessions are still unused.` : undefined}
-          onClose={() => setAsking(null)}
+          onClose={() => { if (!sheetBusy) setAsking(null); }}
           footer={
-            <VoltButton label="Send the request" enabled={Boolean(asking)}
+            <VoltButton label="Send the request" enabled={Boolean(asking) && !sheetBusy}
+              busy={sheetBusy} busyLabel="Sending…"
               onPress={() => {
                 const pack = asking;
                 if (!pack) return;
-                void run(async () => {
+                void runSheet(async () => {
                   await requestCancellation(pack.coachId, pack.packageId, reason);
                   track('package_cancellation_requested');
                   setAsking(null);
@@ -466,7 +502,39 @@ export function BookingsOverlay() {
           </Text>
           <Field value={reason} onChange={setReason} label="Why, optionally"
             placeholder="Moving away, injured, changed plans" />
+          {sheetError ? (
+            <Text accessibilityRole="alert" style={[t.bodySm, { color: c.danger }]}>{sheetError}</Text>
+          ) : null}
         </FormSheet>
+
+        <ConfirmSheet
+          visible={Boolean(notHeld)}
+          title="It did not happen?"
+          body={notHeld
+            ? `The session is called off and ${notHeld.withName.split(' ')[0]} is told. `
+              + 'A pack session goes back to your pack.'
+            : ''}
+          confirmLabel="It did not happen"
+          confirmIcon="x-circle"
+          busy={sheetBusy}
+          busyLabel="Saving…"
+          error={sheetError}
+          onCancel={() => { if (!sheetBusy) setNotHeld(null); }}
+          onConfirm={() => {
+            const booking = notHeld;
+            if (!booking) return;
+            void runSheet(async () => {
+              await sessionDidNotHappen(booking.id);
+              setNotHeld(null);
+            }, 'Could not change that session.');
+          }}
+        />
+
+        <RescheduleSheet
+          session={moving && { id: moving.id, coachId: moving.withId, scheduledFor: moving.scheduledFor, withName: moving.withName }}
+          onClose={() => setMoving(null)}
+          onDone={() => { setMoving(null); void load('quietly'); }}
+        />
       </View>
     </OverlayScaffold>
   );
@@ -493,13 +561,9 @@ export function byDay(sessions: MyBooking[]): Map<string, MyBooking[]> {
 // Monday-first, matching monthCells and coach_availability.weekday.
 const DOW = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
 
-function MonthCalendar({ sessions, confirmingId, cancellingId, onCancel, onKeep, onConfirmCancel }: {
+function MonthCalendar({ sessions, renderCard }: {
   sessions: MyBooking[];
-  confirmingId: string | null;
-  cancellingId: string | null;
-  onCancel: (b: MyBooking) => void;
-  onKeep: () => void;
-  onConfirmCancel: (b: MyBooking) => void;
+  renderCard: (b: MyBooking) => ReactNode;
 }) {
   const { c, t } = useTheme();
   const today = new Date();
@@ -579,14 +643,7 @@ function MonthCalendar({ sessions, confirmingId, cancellingId, onCancel, onKeep,
           : chosen
             .slice()
             .sort((a, b) => Date.parse(a.scheduledFor) - Date.parse(b.scheduledFor))
-            .map((session) => (
-              <SessionCard key={session.id} booking={session}
-                confirming={confirmingId === session.id}
-                busy={cancellingId === session.id}
-                onAskCancel={canCancel(session.status, session.scheduledFor) ? () => onCancel(session) : undefined}
-                onKeep={onKeep}
-                onConfirmCancel={() => onConfirmCancel(session)} />
-            ))}
+            .map(renderCard)}
       </View>
     </View>
   );
@@ -950,6 +1007,8 @@ function SessionCard({
   onConfirmCancel,
   onAccept,
   onConfirmDone,
+  onNotHeld,
+  onMove,
   ratings,
   onOpen,
 }: {
@@ -968,6 +1027,10 @@ function SessionCard({
   /** Present only on a session whose time has passed and which is still
    *  waiting to be confirmed by this account. */
   onConfirmDone?: () => void;
+  /** Same session: neither side has said it happened, and this one says not. */
+  onNotHeld?: () => void;
+  /** An upcoming coach session that can still be moved. */
+  onMove?: () => void;
 }) {
   const { c, t } = useTheme();
   const s = useStore();
@@ -1007,18 +1070,20 @@ function SessionCard({
         <View style={{ flex: 1 }}>
           <Text style={[t.name, { color: c.txt }]}>{booking.withName}</Text>
           <Text style={[t.bodySm, { color: c.txt2, marginTop: 1 }]}>{when}</Text>
+          {/* Under the name, not beside it: two badges left a long name about
+              40 px on a 320 px phone. */}
+          <Row gap={6} style={{ flexWrap: 'wrap', marginTop: 6 }}>
+            <MicroBadge label={kind.label} bg={kind.bg} fg={kind.fg} />
+            {payNow ? (
+              <Pressable onPress={() => s.set('overlay', 'paymentHistory')} accessibilityRole="button"
+                accessibilityLabel="Awaiting payment. Open payments to pay.">
+                <MicroBadge label="Awaiting payment" bg={badge.bg} fg={badge.fg} />
+              </Pressable>
+            ) : (
+              <MicroBadge label={bookingStatusLabel(booking.status)} bg={badge.bg} fg={badge.fg} />
+            )}
+          </Row>
         </View>
-        <Row gap={6}>
-          <MicroBadge label={kind.label} bg={kind.bg} fg={kind.fg} />
-          {payNow ? (
-            <Pressable onPress={() => s.set('overlay', 'paymentHistory')} accessibilityRole="button"
-              accessibilityLabel="Awaiting payment. Open payments to pay.">
-              <MicroBadge label="Awaiting payment" bg={badge.bg} fg={badge.fg} />
-            </Pressable>
-          ) : (
-            <MicroBadge label={bookingStatusLabel(booking.status)} bg={badge.bg} fg={badge.fg} />
-          )}
-        </Row>
       </Row>
 
       {/* Its time has passed and it is still open, so the only thing left to
@@ -1035,6 +1100,11 @@ function SessionCard({
             busy={busy} busyLabel="Confirming…" enabled={!busy}
             accessibilityLabel={`Confirm the session with ${booking.withName} happened`}
             onPress={onConfirmDone} />
+          {onNotHeld && (
+            <TextAction label="It did not happen" icon="x"
+              accessibilityLabel={`Say the session with ${booking.withName} on ${when} did not happen`}
+              onPress={busy ? undefined : onNotHeld} />
+          )}
         </View>
       )}
       {/* In the archive the card carries the rating and the way into the rest
@@ -1070,11 +1140,11 @@ function SessionCard({
           "are you sure?" underneath the button that asked it left two Declines
           on screen and no way to tell which one was the real answer. */}
       {booking.needsAnswer && onAccept && !confirming && (
-        <Row style={{ marginTop: 10, justifyContent: 'space-between' }} gap={10}>
-          <Text style={[t.caption, { color: c.txt2, flex: 1 }]}>
+        <View style={{ marginTop: 10, gap: 8 }}>
+          <Text style={[t.caption, { color: c.txt2 }]}>
             {booking.withName.split(' ')[0]} asked you to train.
           </Text>
-          <Row gap={14}>
+          <Row gap={14} style={{ flexWrap: 'wrap' }}>
             <TextAction label={busy ? 'Saving…' : 'Accept'} icon="check" busy={busy}
               accessibilityLabel={`Accept training with ${booking.withName} on ${when}`}
               onPress={busy ? undefined : onAccept} />
@@ -1082,13 +1152,13 @@ function SessionCard({
               accessibilityLabel={`Decline training with ${booking.withName} on ${when}`}
               onPress={busy ? undefined : onAskCancel} />
           </Row>
-        </Row>
+        </View>
       )}
 
       {cancellable && confirming ? (
-        <Row style={{ marginTop: 10, justifyContent: 'space-between' }} gap={10}>
-          <Text style={[t.caption, { color: c.txt2, flex: 1 }]}>{ask.question}</Text>
-          <Row gap={14}>
+        <View style={{ marginTop: 10, gap: 8 }}>
+          <Text style={[t.caption, { color: c.txt2 }]}>{ask.question}</Text>
+          <Row gap={14} style={{ flexWrap: 'wrap' }}>
             <TextAction
               label={ask.keep}
               icon="check"
@@ -1104,7 +1174,7 @@ function SessionCard({
               onPress={busy ? undefined : onConfirmCancel}
             />
           </Row>
-        </Row>
+        </View>
       ) : (
         <Row style={{ marginTop: 10 }} gap={8}>
           {/* "Free" rather than "$0" -- a zero price reads like one somebody
@@ -1113,6 +1183,11 @@ function SessionCard({
             {booking.kind === 'partner' ? 'Free' : formatCents(booking.totalCents)}
           </Text>
           <View style={{ flex: 1 }} />
+          {onMove && (
+            <TextAction label="Move" icon="calendar"
+              accessibilityLabel={`Move your session with ${booking.withName} on ${when}`}
+              onPress={busy ? undefined : onMove} />
+          )}
           {cancellable && (
             <TextAction
               label="Cancel"

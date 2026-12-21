@@ -136,16 +136,13 @@ export async function setPackageActive(id: string, active: boolean): Promise<voi
   if (error) throw error;
 }
 
-/** Remove a package outright.
- *
- *  Switching it off is the gentler option and the one the UI offers first:
- *  `client_package_balances` refers to a package by id, so a coach who deletes
- *  one their clients already bought loses the label those balances read from.
- *  Deletion is still allowed -- it is the coach's price list -- but it is not
- *  the default gesture. */
+/** Remove a package. One that somebody has bought cannot be deleted -- their
+ *  purchase points at it (23503) -- so it goes off sale instead: nobody new can
+ *  buy it, and those who did keep what they paid for. */
 export async function removePackage(id: string): Promise<void> {
   await currentAppUserId();
   const { error } = await supabase.from('packages').delete().eq('id', id);
+  if ((error as { code?: string } | null)?.code === '23503') return setPackageActive(id, false);
   if (error) throw error;
 }
 

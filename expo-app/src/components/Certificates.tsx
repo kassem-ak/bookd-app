@@ -135,7 +135,7 @@ export function Certificates({ coachId }: { coachId: string }) {
       <FormSheet
         visible={adding}
         title="Add a certificate"
-        subtitle="It appears on your public profile once an admin has checked it."
+        subtitle="It appears on your public profile straight away."
         onClose={() => { if (!busy && !picking) setAdding(false); }}
         footer={
           <VoltButton label="Add certificate" busy={busy} busyLabel="Saving…"
@@ -180,7 +180,7 @@ export function CertificateTile({ cert, busy, onOpen, onRemove }: {
   onRemove?: () => void;
 }) {
   const { c, t } = useTheme();
-  const approved = cert.status === 'approved';
+  const approved = cert.status === 'verified';
   const pdf = isPdf(cert.fileUrl);
 
   // Hold the tile rather than aim at a trash can on it. The delete button was
@@ -195,8 +195,7 @@ export function CertificateTile({ cert, busy, onOpen, onRemove }: {
       destructive: true as const,
       confirm: {
         title: `Remove ${cert.name}?`,
-        body: 'The certificate and its file are deleted. If it was verified you will have to '
-          + 'upload it and be reviewed again.',
+        body: 'The certificate and its file are deleted.',
         confirmLabel: 'Remove it',
       },
       onPress: onRemove,
@@ -341,7 +340,7 @@ export function CertificateViewer({ cert, onClose }: {
           </Text>
         )}
         <Text style={[t.caption, { color: c.txt3 }]}>
-          {cert.status === 'approved'
+          {cert.status === 'verified'
             ? 'Verified by an admin, and shown as verified on your public profile.'
             : 'Shown on your public profile as you entered it. BOOK’D does not verify certificates.'}
         </Text>

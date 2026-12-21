@@ -9,10 +9,10 @@ import { bindSignupEmail } from './signup';
 WebBrowser.maybeCompleteAuthSession();
 
 let pendingSession: Promise<string> | null = null;
-// Auth ids already checked against a live public.users row this launch. Every
-// write calls ensureAppSession, and the check is a round trip -- doing it once
-// per account rather than once per write.
-const verified = new Set<string>();
+// The public.users id behind each auth id checked this launch. Nearly every
+// read and write asks who we are, and the answer is a round trip that never
+// changes -- so it is asked once per account rather than once per query.
+const appUserIds = new Map<string, string>();
 
 // Ensures a Supabase session before a write. BOOK'D has no guest tier: every
 // account is a registered one, so this reports the signed-in identity and
@@ -57,15 +57,15 @@ export async function ensureAppSession() {
     // every write fails its foreign key forever, wedging the app on a session
     // it can never complete. Sign out so the landing gate can take over --
     // there is no anonymous identity to fall back to any more.
-    if (!verified.has(user.id)) {
-      const { error } = await supabase.rpc('current_app_user');
+    if (!appUserIds.has(user.id)) {
+      const { data, error } = await supabase.rpc('current_app_user');
       if (error) {
         if (!isStaleSessionError(error)) throw error;
-        verified.delete(user.id);
-        await supabase.auth.signOut();
+        await supabase.auth.signOut({ scope: 'local' });
         throw new NotSignedInError();
       }
-      verified.add(user.id);
+      // No id yet is not remembered: the row can still appear.
+      if (typeof data === 'string') appUserIds.set(user.id, data);
     }
     return user.id;
   })();
@@ -89,12 +89,21 @@ export async function ensureAppSession() {
  *  on. Ask the server which app user we are rather than guessing.
  */
 export async function currentAppUserId(): Promise<string> {
-  await ensureAppSession();
-  const { data, error } = await supabase.rpc('current_app_user');
-  if (error) throw error;
-  const id = typeof data === 'string' ? data : null;
+  const id = appUserIds.get(await ensureAppSession());
   if (!id) throw new Error('This account has no profile yet.');
   return id;
+}
+
+/** Whether the account may be used at all. A suspended or banned one gets
+ *  nothing back from any other query, so this is the only way to say why. */
+export type AccountState = { state: 'active' | 'suspended' | 'banned'; until: string | null };
+
+export async function fetchAccountState(): Promise<AccountState> {
+  const { data, error } = await supabase.rpc('my_account_state');
+  const row = (Array.isArray(data) ? data[0] : data) as { state?: string; suspended_until?: string | null } | null;
+  // Not being able to ask is not a suspension: the server refuses the rest anyway.
+  if (error || (row?.state !== 'suspended' && row?.state !== 'banned')) return { state: 'active', until: null };
+  return { state: row.state, until: row.suspended_until ?? null };
 }
 
 // ---- real auth (email/password) -------------------------------------------
@@ -109,17 +118,84 @@ export async function signInEmail(email: string, password: string) {
 /** Send a password-reset email. Returns true when the email was accepted. */
 export async function resetPassword(email: string): Promise<void> {
   assertSupabaseConfigured();
-  const { error } = await supabase.auth.resetPasswordForEmail(email);
+  const { error } = await supabase.auth.resetPasswordForEmail(email, {
+    redirectTo: webOrigin() ?? Linking.createURL('reset-password'),
+  });
   if (error) throw error;
   track('password_reset_requested');
 }
+
+/** Set a new password, and end every other session: whoever else had the old
+ *  one is signed out by this. */
+export async function updatePassword(next: string): Promise<void> {
+  const { error } = await supabase.auth.updateUser({ password: next });
+  if (error) throw error;
+  await supabase.auth.signOut({ scope: 'others' });
+}
+
+/** Change the password of the signed-in account. The current one is checked
+ *  first, so an unlocked phone is not enough to take the account. */
+export async function changePassword(current: string, next: string): Promise<void> {
+  const { data } = await supabase.auth.getUser();
+  const email = data.user?.email;
+  if (!email) throw new NotSignedInError();
+  const { error } = await supabase.auth.signInWithPassword({ email, password: current });
+  if (error) {
+    throw /invalid login credentials/i.test(error.message) ? new Error('That is not your current password.') : error;
+  }
+  await updatePassword(next);
+}
+
+/** Whether this account signs in with a password at all. One made with Google
+ *  has none to change. */
+export async function hasPassword(): Promise<boolean> {
+  const { data } = await supabase.auth.getUser();
+  return Boolean(data.user?.identities?.some((identity) => identity.provider === 'email'));
+}
+
+// ---- links from an email ----------------------------------------------------
+
+const LINK_EXPIRED = 'That link has expired or was already used.';
+export const SIGN_IN_UNFINISHED = 'Sign-in did not finish. Please try again.';
+
+const param = (url: string, name: string) => {
+  const found = new RegExp(`[?&#]${name}=([^&#]*)`).exec(url)?.[1];
+  return found ? decodeURIComponent(found.replace(/\+/g, ' ')) : null;
+};
+
+/** Act on a link from one of our emails, or on the refusal one came back with.
+ *
+ *  Returns null when there is nothing to say: it was not such a link, or it
+ *  worked and the sign-in listener has been told. Otherwise, the sentence to
+ *  show. A `code` on the web is the client's own business (supabase.ts). */
+export async function openAuthLink(url: string): Promise<string | null> {
+  const refusal = param(url, 'error_code') ?? param(url, 'error');
+  if (refusal) return refusal === 'otp_expired' ? LINK_EXPIRED : SIGN_IN_UNFINISHED;
+
+  const tokenHash = param(url, 'token_hash');
+  const type = param(url, 'type');
+  // Only our reset link carries a code here. The one a provider sends back is
+  // exchanged by signInWithProvider, and a code works once.
+  const code = Platform.OS !== 'web' && url.includes('reset-password') ? param(url, 'code') : null;
+  if (!tokenHash && !code) return null;
+  const { error } = tokenHash
+    ? await supabase.auth.verifyOtp({ token_hash: tokenHash, type: (type ?? 'recovery') as 'recovery' })
+    : await supabase.auth.exchangeCodeForSession(code as string);
+  return error ? LINK_EXPIRED : null;
+}
+
+/** Where an email or a provider sends a browser back to: this page, without
+ *  what was in its address. Null on a phone. */
+const webOrigin = () => (
+  Platform.OS === 'web' && typeof window !== 'undefined' ? window.location.origin + window.location.pathname : null
+);
 
 // Returns true when the project requires email confirmation (no session yet).
 export async function signUpEmail(name: string, email: string, password: string) {
   await bindSignupEmail(email);
   // Drop any anonymous guest session first so the signup creates a clean user.
   const { data: existing } = await supabase.auth.getSession();
-  if (existing.session?.user?.is_anonymous) await supabase.auth.signOut();
+  if (existing.session?.user?.is_anonymous) await supabase.auth.signOut({ scope: 'local' });
 
   const { data, error } = await supabase.auth.signUp({
     email,
@@ -141,7 +217,8 @@ export async function signOutUser() {
   // cannot be removed -- and the next account on this phone would keep
   // receiving the previous one's notifications.
   await unregisterPushToken();
-  const { error } = await supabase.auth.signOut();
+  // This device only. The default signs the account out everywhere.
+  const { error } = await supabase.auth.signOut({ scope: 'local' });
   if (error) throw error;
 }
 
@@ -158,6 +235,11 @@ export const SSO_LABELS: Record<SsoProvider, string> = {
   azure: 'Microsoft',
   apple: 'Apple',
 };
+
+/** The ones on offer. Apple is still off in Supabase Auth, so its button could
+ *  only ever answer "not set up yet". Add 'apple' here once it is on -- before
+ *  an iPhone release, because the App Store requires it beside the others. */
+export const SSO_PROVIDERS: readonly SsoProvider[] = ['facebook', 'google', 'azure'];
 
 /** Thrown when the provider is switched off in Supabase Auth. */
 export class ProviderDisabledError extends Error {
@@ -199,12 +281,12 @@ export async function signInWithProvider(provider: SsoProvider) {
   await assertProviderEnabled(provider);
   // Drop any anonymous guest session so the SSO account is a clean identity.
   const { data: existing } = await supabase.auth.getSession();
-  if (existing.session?.user?.is_anonymous) await supabase.auth.signOut();
+  if (existing.session?.user?.is_anonymous) await supabase.auth.signOut({ scope: 'local' });
 
   // Supabase needs Microsoft's email claim to identify the account.
   const scopes = provider === 'azure' ? 'email' : undefined;
   if (Platform.OS === 'web') {
-    const redirectTo = typeof window !== 'undefined' ? window.location.origin + window.location.pathname : undefined;
+    const redirectTo = webOrigin() ?? undefined;
     const { error } = await supabase.auth.signInWithOAuth({ provider, options: { redirectTo, scopes } });
     if (error) throw error;
     return false; // browser navigates away
@@ -267,7 +349,9 @@ export async function deleteAccount(): Promise<void> {
 
   await unregisterPushToken();
   const { data, error } = await supabase.functions.invoke('delete-account', { method: 'POST' });
-  if (error) throw error;
+  // A refusal ("You still have 1 session booked...") arrives as a non-2xx
+  // reply, whose body the client keeps out of `error.message`.
+  if (error) throw new Error((await (error as { context?: Response }).context?.json?.().catch(() => null))?.error ?? error.message);
   if (data && typeof data === 'object' && 'error' in data) {
     throw new Error(String((data as { error: unknown }).error));
   }
@@ -275,5 +359,5 @@ export async function deleteAccount(): Promise<void> {
   track('account_deleted');
   // The credentials are gone; drop the local session so the app returns to the
   // landing gate instead of holding a token that no longer resolves.
-  await supabase.auth.signOut();
+  await supabase.auth.signOut({ scope: 'local' });
 }

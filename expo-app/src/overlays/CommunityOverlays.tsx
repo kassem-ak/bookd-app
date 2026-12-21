@@ -1,94 +1,24 @@
 import React, { useEffect, useState } from 'react';
-import { Image, Text, View } from 'react-native';
+import { Image, Linking, Pressable, Text, View } from 'react-native';
 import { CheckoutPanel } from '../components/CheckoutPanel';
 import { CommunityFields } from '../components/CommunityFields';
 import { MissingSubject, OverlayHeader, OverlayScaffold } from '../components/Overlay';
 import {
-  Avatar, Button, Card, Chip, ConfirmSheet, Field, Icon, IconButton, MicroBadge, Row,
+  Button, Card, Chip, ConfirmSheet, Field, Icon, IconButton, MicroBadge, Row,
   SectionHeading, Segmented, StripedPlaceholder, VoltButton,
 } from '../components/ui';
 import { usePaymentConfig } from '../components/usePaymentConfig';
 import {
-  EventDetail, EventPhoto, feeLabel, fetchEvent, fetchEventPhotos, rsvpToEvent,
+  draftProblem, EventDetail, EventDraft, EventPhoto, feeLabel, fetchEvent, fetchEventPhotos,
+  fetchJoinLink, mapsUrl, placeAddress, PlaceSuggestion, PLATFORMS, PRIVACY_CHOICES, rsvpToEvent,
+  searchPlaces,
 } from '../lib/events';
+import { DatePickerSheet } from '../components/DatePickerSheet';
 import { fetchAwaitingPayment, paymentsOn } from '../lib/payments';
-import { CommunityRole, EventSuggestion, isMeetup } from '../state/models';
+import { isMeetup } from '../state/models';
 import * as D from '../state/sampleData';
-import { eventDayOptions, isExplicit, useStore } from '../state/store';
+import { isExplicit, useOnReturn, useStore } from '../state/store';
 import { alpha, useTheme } from '../theme';
-
-const roleLabel: Record<CommunityRole, string> = { ADMIN: 'Admin', MODERATOR: 'Moderator', MEMBER: 'Member' };
-
-export function CommunityDetailOverlay() {
-  const { c, t } = useTheme();
-  const s = useStore();
-  const cm = s.communityById(s.communityId);
-  if (!cm) return <MissingSubject title="Community" message="This community is no longer listed." onBack={s.closeOverlay} />;
-  const evs = s.allEvents().filter((e) => e.communityId === cm.id);
-  const role = s.currentCommunityRole(cm.id);
-  const canModerate = s.canModerateCommunity(cm.id);
-  const suggestions = s.eventSuggestions.filter((item) => item.communityId === cm.id);
-
-  return (
-    <OverlayScaffold header={<OverlayHeader title="Community" onBack={s.closeOverlay} />}>
-      <View style={{ paddingHorizontal: 18 }}>
-        <Card style={{ padding: 15 }}>
-          <Row gap={14} style={{ alignItems: 'flex-start' }}>
-            <Avatar initials={cm.code} size={64} radius={17} bg={cm.tint} />
-            <View style={{ flex: 1 }}>
-              <Row gap={8} style={{ flexWrap: 'wrap' }}>
-                <Text style={[t.overlayTitle, { color: c.txt }]}>{cm.sport}</Text>
-                {cm.official && <MicroBadge label="Official" bg={alpha(c.volt, 0.14)} fg={c.accent} />}
-                <RoleBadge role={role} />
-              </Row>
-              <Text style={[t.caption, { color: c.txt3, marginTop: 3 }]}>{cm.members} members</Text>
-            </View>
-          </Row>
-          <Text style={[t.bodySm, { color: c.txt2, marginTop: 12 }]}>{s.communityAbout(cm.id)}</Text>
-          {canModerate && (
-            <Button label="Edit details" icon="edit-2" onPress={s.openEditCommunity}
-              style={{ marginTop: 12 }} />
-          )}
-        </Card>
-
-        <Row style={{ marginTop: 22, marginBottom: 11, justifyContent: 'space-between' }}>
-          <SectionHeading>Events</SectionHeading>
-          <Button label={canModerate ? 'Create' : 'Suggest event'} icon="plus"
-            onPress={canModerate ? s.openCreateEvent : s.openSuggestEvent} />
-        </Row>
-        <View style={{ gap: 10 }}>
-          {evs.map((ev) => (
-            <Card key={ev.id} onPress={() => s.openEvent(ev.id, 'community')} style={{ padding: 14 }}>
-              <Row style={{ justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                <View style={{ flex: 1, paddingRight: 10 }}>
-                  <MicroBadge label={ev.type} bg={isMeetup(ev) ? alpha(c.volt, 0.12) : alpha(c.amber, 0.2)} fg={isMeetup(ev) ? c.accent : c.amberText} />
-                  <Text style={[t.name, { color: c.txt, marginTop: 6 }]}>{ev.title}</Text>
-                  <Text style={[t.bodySm, { color: c.txt2, marginTop: 1 }]}>{ev.whenLabel} - {ev.loc}</Text>
-                </View>
-                <Text style={[t.caption, { color: c.txt3 }]}>{ev.attendees} going</Text>
-              </Row>
-            </Card>
-          ))}
-        </View>
-
-        {suggestions.length > 0 && (
-          <>
-            <SectionHeading style={{ marginTop: 22, marginBottom: 11 }}>Event suggestions</SectionHeading>
-            <View style={{ gap: 10 }}>
-              {suggestions.map((item) => (
-                <SuggestionCard key={item.id} suggestion={item} canApprove={canModerate && item.status === 'PENDING'} onApprove={() => s.approveEventSuggestion(item.id)} />
-              ))}
-            </View>
-          </>
-        )}
-
-        {/* The Roles roster and the "Local groups" list were dropped for release:
-            both rendered a hard-coded set of invented members and sub-groups.
-            Restore each once a real members / sub-groups table exists. */}
-      </View>
-    </OverlayScaffold>
-  );
-}
 
 export function EventDetailOverlay() {
   const { c, t } = useTheme();
@@ -107,7 +37,10 @@ export function EventDetailOverlay() {
   const [paying, setPaying] = useState(false);
   const [rsvpError, setRsvpError] = useState<string | null>(null);
   const [rsvpBusy, setRsvpBusy] = useState(false);
+  const [joinLink, setJoinLink] = useState<string | null>(null);
   const evId = ev?.id ?? null;
+  const [visit, setVisit] = useState(0);
+  useOnReturn(() => setVisit(visit + 1));
   useEffect(() => { setPaying(false); setRsvpError(null); setRsvpBusy(false); }, [evId]);
   useEffect(() => {
     if (!evId) { setDetail(null); setPhotos([]); return; }
@@ -119,17 +52,20 @@ export function EventDetailOverlay() {
       if (!found) { setPhotos([]); return; }
       const gallery = await fetchEventPhotos(found.id).catch(() => [] as EventPhoto[]);
       if (active) setPhotos(gallery);
+      const link = found.mode === 'online' ? await fetchJoinLink(found.id).catch(() => null) : null;
+      if (active) setJoinLink(link);
     })();
     return () => { active = false; };
-  }, [evId]);
+  }, [evId, visit]);
 
-  const manages = s.canModerateCommunity(s.communityId);
+  // The event's own community: from the feed there is no other.
+  const manages = s.canModerateCommunity(ev?.communityId);
   // The server refuses leaving once the event has started; so does the button.
   const started = detail?.startsAt ? Date.parse(detail.startsAt) <= Date.now() : false;
-  if (!ev) return <MissingSubject title="Event" message="This event is no longer listed." onBack={() => s.set('overlay', s.returnTo)} />;
+  if (!ev) return <MissingSubject title="Event" message="This event is no longer listed." onBack={s.closeOverlay} />;
   return (
     <OverlayScaffold
-      header={<OverlayHeader title={ev.type} onBack={() => s.set('overlay', s.returnTo)}
+      header={<OverlayHeader title={ev.type} onBack={s.closeOverlay}
         trailing={manages ? (
           <IconButton icon="edit-2" accessibilityLabel="Edit this event"
             onPress={() => s.set('overlay', 'manageEvent')} />
@@ -226,7 +162,27 @@ export function EventDetailOverlay() {
         <Text style={[t.pageTitle, { fontSize: 22, color: c.txt, marginTop: 10 }]}>{ev.title}</Text>
         <View style={{ gap: 12, marginTop: 16 }}>
           <Row gap={12}><Icon name="calendar" size={18} color={c.accent} /><Text style={[t.body, { color: c.soft }]}>{ev.whenLabel}</Text></Row>
-          <Row gap={12}><Icon name="map-pin" size={18} color={c.accent} /><Text style={[t.body, { color: c.soft }]}>{ev.loc}</Text></Row>
+          {detail?.mode === 'online' ? (
+            <Row gap={12}>
+              <Icon name="video" size={18} color={c.accent} />
+              <Text style={[t.body, { color: c.soft, flex: 1 }]}>Online, on {ev.loc}</Text>
+              {joinLink && <Button label="Join" icon="external-link" onPress={() => void Linking.openURL(joinLink)}
+                accessibilityLabel={`Join on ${ev.loc}`} />}
+            </Row>
+          ) : (
+            <Pressable accessibilityRole="link" accessibilityLabel={`${ev.loc}. Open in Google Maps`}
+              onPress={() => void Linking.openURL(mapsUrl(ev.loc, detail?.placeId, detail?.address))}
+              style={{ minHeight: 44, justifyContent: 'center' }}>
+              <Row gap={12}>
+                <Icon name="map-pin" size={18} color={c.accent} />
+                <View style={{ flex: 1 }}>
+                  <Text style={[t.body, { color: c.soft }]}>{ev.loc}</Text>
+                  {detail?.address ? <Text style={[t.caption, { color: c.txt3 }]}>{detail.address}</Text> : null}
+                  <Text style={[t.caption, { color: c.accent }]}>Open in Google Maps</Text>
+                </View>
+              </Row>
+            </Pressable>
+          )}
           <Row gap={12}><Icon name="user" size={18} color={c.accent} /><Text style={[t.body, { color: c.soft }]}>Hosted by {ev.host}</Text></Row>
           <Row gap={12}><Icon name="users" size={18} color={c.accent} /><Text style={[t.body, { color: c.soft }]}>{ev.attendees} going</Text></Row>
         </View>
@@ -259,23 +215,24 @@ export function EventDetailOverlay() {
 export function CreateEventOverlay() {
   const { c, t } = useTheme();
   const s = useStore();
-  const blocked = isExplicit(s.newTitle);
-  const named = s.newTitle.trim().length > 0 && s.newLoc.trim().length > 0;
-  const canCreate = named && !blocked && s.canModerateCommunity(s.newSport);
+  const blocked = isExplicit(s.newTitle) || isExplicit(s.newLoc);
+  const named = s.newTitle.trim().length > 0 || s.newLoc.trim().length > 0;
+  const problem = draftProblem(s.newTitle, s.newLoc, s.eventDraft);
+  const canCreate = !problem && !blocked && s.writeBusy !== 'event-create' && s.canModerateCommunity(s.newSport);
   if (!s.canModerateCommunity(s.newSport)) return <EventSuggestionOverlay />;
   if (s.evtCreated) {
     return (
-      <OverlayScaffold header={<OverlayHeader title="Create event" onBack={() => s.set('overlay', 'community')} />}>
+      <OverlayScaffold header={<OverlayHeader title="Create event" onBack={s.closeOverlay} />}>
         <SuccessBody title="Event created" body="Your meetup is live in the community. Members nearby can now RSVP." />
       </OverlayScaffold>
     );
   }
   return (
     <OverlayScaffold
-      header={<OverlayHeader title="Create event" onBack={() => s.set('overlay', 'community')} />}
-      bottomBar={<View style={{ padding: 16, backgroundColor: c.bg }}><VoltButton label={blocked ? 'Edit blocked content to continue' : canCreate ? 'Create event' : 'Add a title and a place'} enabled={canCreate} onPress={s.submitEvent} /></View>}
+      header={<OverlayHeader title="Create event" dirty={named} onBack={s.closeOverlay} />}
+      bottomBar={<View style={{ padding: 16, backgroundColor: c.bg }}><VoltButton label={blocked ? 'Edit blocked content to continue' : problem ?? (s.writeBusy === 'event-create' ? 'Creating…' : 'Create event')} enabled={canCreate} onPress={s.submitEvent} /></View>}
     >
-      <EventForm blocked={blocked} blockedCopy="Contains blocked content. Edit it to continue; nothing has been sent for review." />
+      <EventForm blocked={blocked} manager blockedCopy="Contains blocked content. Edit it to continue; nothing has been sent for review." />
     </OverlayScaffold>
   );
 }
@@ -283,19 +240,20 @@ export function CreateEventOverlay() {
 export function EventSuggestionOverlay() {
   const { c } = useTheme();
   const s = useStore();
-  const blocked = isExplicit(s.newTitle);
-  const canSend = s.newTitle.trim().length > 0 && s.newLoc.trim().length > 0 && !blocked;
+  const blocked = isExplicit(s.newTitle) || isExplicit(s.newLoc);
+  const problem = draftProblem(s.newTitle, s.newLoc, s.eventDraft);
+  const canSend = !problem && !blocked && s.writeBusy !== 'event-suggestion';
   if (s.eventSuggested) {
     return (
-      <OverlayScaffold header={<OverlayHeader title="Suggest event" onBack={() => s.set('overlay', 'community')} />}>
+      <OverlayScaffold header={<OverlayHeader title="Suggest event" onBack={s.closeOverlay} />}>
         <SuccessBody title="Suggestion sent" body="Admins and moderators can approve it for the community calendar." />
       </OverlayScaffold>
     );
   }
   return (
     <OverlayScaffold
-      header={<OverlayHeader title="Suggest event" onBack={() => s.set('overlay', 'community')} />}
-      bottomBar={<View style={{ padding: 16, backgroundColor: c.bg }}><VoltButton label={blocked ? 'Edit blocked content to continue' : canSend ? 'Send suggestion' : 'Add a title and a place'} enabled={canSend} onPress={s.submitEventSuggestion} /></View>}
+      header={<OverlayHeader title="Suggest event" onBack={s.closeOverlay} />}
+      bottomBar={<View style={{ padding: 16, backgroundColor: c.bg }}><VoltButton label={blocked ? 'Edit blocked content to continue' : problem ?? (s.writeBusy === 'event-suggestion' ? 'Sending…' : 'Send suggestion')} enabled={canSend} onPress={s.submitEventSuggestion} /></View>}
     >
       <EventForm blocked={blocked} blockedCopy="Contains blocked content. Edit it to continue; nothing has been sent for review." />
     </OverlayScaffold>
@@ -325,15 +283,15 @@ export function StartCommunityOverlay() {
   if (s.commCreated) {
     return (
       <OverlayScaffold
-        header={<OverlayHeader title="Start community" onBack={() => s.set('overlay', 'community')} />}
+        header={<OverlayHeader title="Start community" onBack={() => s.replaceOverlay('communityProfile', { communityId: s.communityId })} />}
         bottomBar={(
           <View style={{ padding: 16, backgroundColor: c.bg, gap: 10 }}>
             <VoltButton
               label="Add a picture and a gallery"
               icon="image"
-              onPress={() => s.set('overlay', 'editCommunity')}
+              onPress={() => { s.replaceOverlay('communityProfile', { communityId: s.communityId }); s.openEditCommunity(); }}
             />
-            <Button label="Not now" full onPress={() => s.set('overlay', 'community')} />
+            <Button label="Not now" full onPress={() => s.replaceOverlay('communityProfile', { communityId: s.communityId })} />
           </View>
         )}
       >
@@ -349,7 +307,7 @@ export function StartCommunityOverlay() {
 
   return (
     <OverlayScaffold
-      header={<OverlayHeader title="Start community" subtitle="You will be its owner" onBack={s.closeOverlay} />}
+      header={<OverlayHeader title="Start community" subtitle="You will be its owner" dirty={draft.name.trim() !== '' || draft.about.trim() !== ''} onBack={s.closeOverlay} />}
       bottomBar={(
         <View style={{ padding: 16, backgroundColor: c.bg }}>
           <VoltButton
@@ -425,64 +383,121 @@ export function RequestOverlay() {
   );
 }
 
-function EventForm({ blocked, blockedCopy }: { blocked: boolean; blockedCopy: string }) {
+function EventForm({ blocked, blockedCopy, manager = false }: { blocked: boolean; blockedCopy: string; manager?: boolean }) {
   const { c, t } = useTheme();
   const s = useStore();
+  const d = s.eventDraft;
+  const edit = (change: Partial<EventDraft>) => s.set('eventDraft', { ...useStore.getState().eventDraft, ...change });
+  const [picking, setPicking] = useState(false);
+  const otherPlatform = d.platform !== '' && !PLATFORMS.includes(d.platform);
+  const [typingOther, setTypingOther] = useState(otherPlatform);
   return (
     <View style={{ paddingHorizontal: 18 }}>
       <SectionHeading style={{ marginBottom: 11 }}>Type</SectionHeading>
       <Segmented options={[{ key: 'Meetup', label: 'Meetup' }, { key: 'Event', label: 'Event' }]} selected={s.newType} onSelect={(k) => s.set('newType', k)} fontSize={13} pad={9} />
 
+      <SectionHeading style={{ marginTop: 22, marginBottom: 11 }}>Title</SectionHeading>
+      <Field value={s.newTitle} onChange={(v) => s.set('newTitle', v)} placeholder="Saturday long run..." label="Title" />
+
       <SectionHeading style={{ marginTop: 22, marginBottom: 11 }}>Day</SectionHeading>
-      <Row style={{ flexWrap: 'wrap' }} gap={8}>
-        {eventDayOptions().map((d, i) => <Chip key={d.label} label={d.label} active={s.newDay === i} onPress={() => s.set('newDay', i)} />)}
-      </Row>
+      <Button label={d.date ? dayLabel(d.date) : 'Choose a day'} icon="calendar" full onPress={() => setPicking(true)}
+        accessibilityLabel={d.date ? `Day: ${dayLabel(d.date)}. Change it` : 'Choose a day'} />
+      <DatePickerSheet visible={picking} title="Which day?" confirmLabel="Use this day"
+        onClose={() => setPicking(false)} onConfirm={(date) => { edit({ date }); setPicking(false); }} />
 
       <SectionHeading style={{ marginTop: 22, marginBottom: 11 }}>Time</SectionHeading>
       <Row style={{ flexWrap: 'wrap' }} gap={8}>
-        {D.slotDefs.map((slot, i) => <Chip key={slot} label={slot} active={s.newTime === i} onPress={() => s.set('newTime', i)} />)}
+        {D.slotDefs.map((slot) => <Chip key={slot} label={slot} active={d.time === slot} onPress={() => edit({ time: slot })} />)}
       </Row>
-
-      <SectionHeading style={{ marginTop: 22, marginBottom: 11 }}>Title</SectionHeading>
-      <Field value={s.newTitle} onChange={(v) => s.set('newTitle', v)} placeholder="Saturday long run..." />
+      <Text style={[t.caption, { color: c.txt3, marginTop: 6 }]}>Beirut time.</Text>
 
       <SectionHeading style={{ marginTop: 22, marginBottom: 11 }}>Where</SectionHeading>
-      <Field value={s.newLoc} onChange={(v) => s.set('newLoc', v)} placeholder="Corniche, Beirut..." />
+      <Segmented options={[{ key: 'onsite', label: 'On site' }, { key: 'online', label: 'Online' }]} selected={d.mode}
+        onSelect={(k) => edit({ mode: k as EventDraft['mode'] })} fontSize={13} pad={9} />
+      <View style={{ marginTop: 12 }}>
+        {d.mode === 'onsite' ? (
+          <PlaceField value={s.newLoc} address={d.address} chosen={!!d.placeId}
+            onType={(v) => { s.set('newLoc', v); if (useStore.getState().eventDraft.placeId) edit({ placeId: null, address: null }); }}
+            onChoose={(place, address) => { s.set('newLoc', place.name); edit({ placeId: place.id, address: address ?? place.address }); }} />
+        ) : (
+          <View style={{ gap: 10 }}>
+            <Text style={[t.caption, { color: c.txt2 }]}>Which platform?</Text>
+            <Row style={{ flexWrap: 'wrap' }} gap={8}>
+              {PLATFORMS.map((name) => (
+                <Chip key={name} label={name} active={!typingOther && d.platform === name}
+                  onPress={() => { setTypingOther(false); edit({ platform: name }); }} />
+              ))}
+              <Chip label="Other" active={typingOther} onPress={() => { setTypingOther(true); edit({ platform: '' }); }} />
+            </Row>
+            {typingOther && <Field value={d.platform} onChange={(v) => edit({ platform: v })} placeholder="Name of the platform" label="Platform" />}
+            {manager && (
+              <>
+                <Field value={d.link} onChange={(v) => edit({ link: v })} placeholder="https://… (optional)" label="Join link" />
+                <Text style={[t.caption, { color: c.txt3 }]}>Only people going, and the people running the community, see the link.</Text>
+              </>
+            )}
+          </View>
+        )}
+      </View>
+
+      {manager && (
+        <>
+          <SectionHeading style={{ marginTop: 22, marginBottom: 11 }}>Who can see it</SectionHeading>
+          <Row style={{ flexWrap: 'wrap' }} gap={8}>
+            {PRIVACY_CHOICES.map((choice) => (
+              <Chip key={choice.key} label={choice.label} active={d.privacy === choice.key} onPress={() => edit({ privacy: choice.key })} />
+            ))}
+          </Row>
+          <Text style={[t.caption, { color: c.txt3, marginTop: 6 }]}>
+            {PRIVACY_CHOICES.find((choice) => choice.key === d.privacy)?.blurb
+              ?? 'Not chosen: members only in a closed community, anyone in an open one.'}
+          </Text>
+        </>
+      )}
       {blocked && <Text style={[t.caption, { color: c.danger, marginTop: 8 }]}>{blockedCopy}</Text>}
     </View>
   );
 }
 
-function SuggestionCard({ suggestion, canApprove, onApprove }: { suggestion: EventSuggestion; canApprove: boolean; onApprove: () => void }) {
+/** "Sat 4 Jan" for a yyyy-mm-dd day. */
+function dayLabel(key: string) {
+  const [year, month, day] = key.split('-').map(Number);
+  return new Date(year, month - 1, day).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+}
+
+/** Typed text, with Google's places offered underneath when search is set up.
+ *  Without it, or when it fails, the typed text is the place, as before. */
+function PlaceField({ value, address, chosen, onType, onChoose }: {
+  value: string; address: string | null; chosen: boolean;
+  onType: (v: string) => void; onChoose: (place: PlaceSuggestion, address: string | null) => void;
+}) {
   const { c, t } = useTheme();
+  // One Google session per form: the searches and the final pick bill as one.
+  const [session] = useState(() => `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const [results, setResults] = useState<PlaceSuggestion[]>([]);
+  useEffect(() => {
+    if (chosen || value.trim().length < 3) { setResults([]); return; }
+    let live = true;
+    const timer = setTimeout(() => {
+      void searchPlaces(value.trim(), session).then((found) => { if (live) setResults(found ?? []); });
+    }, 350);
+    return () => { live = false; clearTimeout(timer); };
+  }, [value, chosen, session]);
   return (
-    <Card style={{ padding: 14 }}>
-      <Row style={{ justifyContent: 'space-between', alignItems: 'flex-start' }}>
-        <View style={{ flex: 1, paddingRight: 10 }}>
-          <Row gap={8} style={{ flexWrap: 'wrap' }}>
-            <MicroBadge label={suggestion.type} bg={alpha(c.volt, 0.12)} fg={c.accent} />
-            <MicroBadge label={suggestion.status === 'PENDING' ? 'Pending' : 'Approved'} bg={suggestion.status === 'PENDING' ? c.surface2 : alpha(c.volt, 0.14)} fg={suggestion.status === 'PENDING' ? c.txt2 : c.accent} />
-          </Row>
-          <Text style={[t.name, { color: c.txt, marginTop: 8 }]}>{suggestion.title}</Text>
-          <Text style={[t.bodySm, { color: c.txt2, marginTop: 1 }]}>{suggestion.whenLabel} - {suggestion.requestedBy}</Text>
-        </View>
-        {canApprove && (
-          <Button label="Approve" icon="check" tone="primary" height={44} onPress={onApprove} />
-        )}
-      </Row>
-    </Card>
+    <View style={{ gap: 8 }}>
+      <Field value={value} onChange={onType} placeholder="Corniche, Beirut..." label="Place" />
+      {chosen && address ? <Text style={[t.caption, { color: c.txt2 }]}>{address}</Text> : null}
+      {results.map((place) => (
+        <Card key={place.id} style={{ padding: 12, minHeight: 44 }}
+          onPress={async () => { setResults([]); onChoose(place, await placeAddress(place.id, session)); }}>
+          <Text style={[t.name, { color: c.txt }]}>{place.name}</Text>
+          {place.address ? <Text style={[t.caption, { color: c.txt3 }]}>{place.address}</Text> : null}
+        </Card>
+      ))}
+    </View>
   );
 }
 
-function RoleBadge({ role }: { role: CommunityRole }) {
-  const { c } = useTheme();
-  const elevated = role !== 'MEMBER';
-  return <MicroBadge label={roleLabel[role]} bg={elevated ? alpha(c.amber, 0.2) : c.surface2} fg={elevated ? c.amberText : c.txt2} />;
-}
-
-// `tone` exists because this was being used for a permission refusal: a 74pt
-// volt tick above the words "Only admins can edit this", which is the shape of
-// a success and reads as one.
 function SuccessBody({ title, body, tone = 'done' }: {
   title: string;
   body: string;

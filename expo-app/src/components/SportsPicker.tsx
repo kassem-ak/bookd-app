@@ -2,7 +2,10 @@ import React, { useState } from 'react';
 import { Modal, Pressable, ScrollView, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Sport } from '../lib/profiles';
+import { useBackCloses } from '../navigation/back';
 import { useTheme } from '../theme';
+import { ErrorBanner } from './ErrorBanner';
+import { SlideUp } from './shell';
 import { SportSearch } from './SportSearch';
 import { Button, Icon, MicroBadge, Row, SectionHeading, VoltButton } from './ui';
 import { useSports } from './useSports';
@@ -52,6 +55,10 @@ export function SportsPicker({ selected, onChange, coach = false, single = false
   const promote = (id: string) => onChange([id, ...selected.filter((other) => other !== id)]);
 
   const close = () => setOpen(false);
+  // Still mounted while it slides away.
+  const [mounted, setMounted] = useState(false);
+  if (open && !mounted) setMounted(true);
+  useBackCloses(open, close);
 
   return (
     <View style={{ gap: 14 }}>
@@ -130,20 +137,11 @@ export function SportsPicker({ selected, onChange, coach = false, single = false
 
       {!loading && !error && !sports.length && <Text style={[t.bodySm, { color: c.txt3 }]}>No sports or hobbies are available yet.</Text>}
 
-      <Modal visible={open} transparent animationType="slide" onRequestClose={close}>
+      <Modal visible={mounted} transparent animationType="none" onRequestClose={close}>
         {/* The backdrop dismisses, which is what every sheet on a phone does.
             Choices are applied as they are tapped, so leaving by any route
             keeps them -- there is no half-finished state to discard. */}
-        <Pressable accessibilityRole="button" accessibilityLabel="Close the list"
-          onPress={close} style={{ flex: 1, backgroundColor: c.scrim }} />
-        <View
-          accessibilityViewIsModal
-          style={{
-            position: 'absolute', left: 0, right: 0, bottom: 0, top: '12%',
-            backgroundColor: c.bg, borderTopLeftRadius: 24, borderTopRightRadius: 24,
-            borderTopWidth: 1, borderColor: c.line, overflow: 'hidden',
-          }}
-        >
+        <SlideUp open={open} onClose={close} onClosed={() => setMounted(false)} label="the list" style={{ height: '88%' }}>
           <View style={{ padding: 18, gap: 12, borderBottomWidth: 1, borderBottomColor: c.line2 }}>
             <Row style={{ alignItems: 'center', justifyContent: 'space-between' }}>
               <Text style={[t.overlayTitle, { fontSize: 20, color: c.txt }]}>Sports and hobbies</Text>
@@ -172,7 +170,8 @@ export function SportsPicker({ selected, onChange, coach = false, single = false
             backgroundColor: c.bg, borderTopWidth: 1, borderTopColor: c.line }}>
             <VoltButton label={selected.length ? `Done · ${selected.length} chosen` : 'Done'} onPress={close} />
           </View>
-        </View>
+        </SlideUp>
+        <ErrorBanner />
       </Modal>
     </View>
   );

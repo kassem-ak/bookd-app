@@ -52,11 +52,14 @@ export function CheckoutPanel({ subjectId, onPaid, onNone, onFound }: {
   const foundRef = useRef(false);
 
   const load = useCallback(async () => {
-    const [p, m] = await Promise.all([fetchAwaitingPayment(subjectId), listPaymentMethods()]);
-    const payable = m.filter((x) => x.canPay);
+    // The payment first, and nothing else when there is none: with payments
+    // off that is every booking, and a failed read of the cards must not stand
+    // between somebody and "You are booked".
+    const p = await fetchAwaitingPayment(subjectId);
+    if (!p) { setPayment(null); onNoneRef.current?.(); return; }
+    const payable = (await listPaymentMethods()).filter((x) => x.canPay);
     setPayment(p);
-    if (!p) onNoneRef.current?.();
-    else if (!foundRef.current) { foundRef.current = true; onFoundRef.current?.(); }
+    if (!foundRef.current) { foundRef.current = true; onFoundRef.current?.(); }
     setMethods(payable);
     setChosen((current) => current ?? payable.find((x) => x.defaultPay)?.id ?? payable[0]?.id ?? null);
   }, [subjectId]);
@@ -71,7 +74,9 @@ export function CheckoutPanel({ subjectId, onPaid, onNone, onFound }: {
     return () => clearInterval(id);
   }, []);
 
-  if (loadFailed && !payment) return <ErrorNote message="Could not load your payment." onRetry={first} />;
+  if (loadFailed && !payment) {
+    return <ErrorNote message="Your booking is saved. We could not check whether there is anything to pay." onRetry={first} />;
+  }
   if (payment === undefined) return <ActivityIndicator color={c.accent} style={{ marginVertical: 24 }} />;
   if (payment === null) return null;
 

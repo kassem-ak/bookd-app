@@ -9,6 +9,8 @@
 
 import { PickedAvatar } from './avatars';
 import { cleanNote } from './availability';
+import { beirutInstant } from './calendarGrid';
+import { websiteProblem } from './socialLinks';
 import { currentAppUserId } from './bookings';
 import {
   eventSchemaReady, isMissingColumn, isMissingFunction, isMissingTable,
@@ -35,6 +37,9 @@ export type EventDetail = {
   attendeesCount: number;
   /** When it starts, if set; leaving is refused once it has. */
   startsAt: string | null;
+  mode: EventMode;
+  placeId: string | null;
+  address: string | null;
 };
 
 export type EventPhoto = {
@@ -70,7 +75,7 @@ export const INVITE_CHOICES: { key: InvitePolicy; label: string; blurb: string }
 ];
 
 const FULL = 'id, community_id, type, title, starts_at, when_label, location, attendees_count, '
-  + 'description, cover_url, privacy, invite_policy, fee_cents';
+  + 'description, cover_url, privacy, invite_policy, fee_cents, mode, place_id, address, online_platform';
 const BASE = 'id, community_id, type, title, starts_at, when_label, location, attendees_count';
 
 function detailFrom(row: Record<string, unknown>): EventDetail {
@@ -90,6 +95,9 @@ function detailFrom(row: Record<string, unknown>): EventDetail {
     feeCents: (row.fee_cents as number) ?? 0,
     attendeesCount: (row.attendees_count as number) ?? 0,
     startsAt: (row.starts_at as string) ?? null,
+    mode: row.mode === 'online' ? 'online' : 'onsite',
+    placeId: (row.place_id as string) ?? null,
+    address: (row.address as string) ?? null,
   };
 }
 
@@ -161,6 +169,131 @@ export async function updateEvent(
   }
 }
 
+// --- When and where, shared by create and suggest ----------------------------
+
+export type EventMode = 'onsite' | 'online';
+
+/** The parts of the create and suggest form the store does not already hold
+ *  (title, type and the typed place stay in newTitle, newType, newLoc). */
+export type EventDraft = {
+  /** yyyy-mm-dd, Beirut's calendar. */
+  date: string;
+  time: string;
+  mode: EventMode;
+  placeId: string | null;
+  address: string | null;
+  platform: string;
+  link: string;
+  /** null leaves it to the server: members only in a closed community. */
+  privacy: EventPrivacy | null;
+};
+
+export const EMPTY_EVENT_DRAFT: EventDraft = {
+  date: '', time: '6:30 PM', mode: 'onsite', placeId: null, address: null,
+  platform: '', link: '', privacy: null,
+};
+
+export const PLATFORMS = ['Zoom', 'Google Meet', 'Microsoft Teams', 'Discord', 'WhatsApp', 'YouTube Live', 'Instagram Live'];
+
+/** What is still missing, in the words the button shows, or null when the
+ *  draft can be sent. `now` is a parameter so the check can be tested. */
+export function draftProblem(title: string, where: string, d: EventDraft, now = Date.now()): string | null {
+  if (!title.trim()) return 'Add a title';
+  if (!d.date) return 'Choose a day';
+  if (Date.parse(beirutInstant(d.date, d.time)) <= now) return 'Choose a time that has not passed';
+  if (d.mode === 'online' && !d.platform.trim()) return 'Say which platform';
+  if (d.mode === 'onsite' && !where.trim()) return 'Add a place';
+  if (d.mode === 'online' && d.link.trim() && !/^https?:\/\/\S+\.\S+/i.test(d.link.trim())) {
+    return 'The join link has to start with https://';
+  }
+  return null;
+}
+
+function draftArgs(title: string, type: string, where: string, d: EventDraft) {
+  return {
+    p_type: type,
+    p_title: title.trim(),
+    p_starts_at: beirutInstant(d.date, d.time),
+    p_mode: d.mode,
+    p_location: d.mode === 'onsite' ? where.trim() : null,
+    p_place_id: d.mode === 'onsite' ? d.placeId : null,
+    p_address: d.mode === 'onsite' ? d.address : null,
+    p_platform: d.mode === 'online' ? d.platform.trim() : null,
+  };
+}
+
+/** The new row, shaped like fetchEvents' rows so the store maps it once. */
+const EVENT_ROW = 'id, community_id, subgroup_id, type, title, starts_at, when_label, location, attendees_count, '
+  + 'community:communities(slug), host:users!events_host_id_fkey(name)';
+
+export async function createEvent(community: string, title: string, type: string, where: string, d: EventDraft) {
+  const { data, error } = await supabase
+    .rpc('create_event', {
+      p_community: community, ...draftArgs(title, type, where, d),
+      p_privacy: d.privacy, p_join_url: d.mode === 'online' ? d.link.trim() || null : null,
+    })
+    .select(EVENT_ROW).single();
+  if (error) throw error;
+  return data as unknown as Record<string, unknown>;
+}
+
+export async function suggestEvent(community: string, title: string, type: string, where: string, d: EventDraft) {
+  const { data, error } = await supabase
+    .rpc('suggest_event', { p_community: community, ...draftArgs(title, type, where, d) })
+    .select('id, type, title, when_label, location, status').single();
+  if (error) throw error;
+  return data as unknown as Record<string, unknown>;
+}
+
+export async function declineSuggestion(id: string): Promise<void> {
+  const { error } = await supabase.rpc('decline_event_suggestion', { p_suggestion: id });
+  if (error) throw error;
+}
+
+/** Google Maps, by place id when there is one. Needs no key. */
+export function mapsUrl(name: string, placeId?: string | null, address?: string | null): string {
+  const query = encodeURIComponent([name, address].filter(Boolean).join(', '));
+  return `https://www.google.com/maps/search/?api=1&query=${query}`
+    + (placeId ? `&query_place_id=${encodeURIComponent(placeId)}` : '');
+}
+
+export type PlaceSuggestion = { id: string; name: string; address: string };
+
+/** Search through the places function. Null means search is not available
+ *  here (no key, over the day's allowance, offline): the typed text stands. */
+export async function searchPlaces(q: string, session: string): Promise<PlaceSuggestion[] | null> {
+  try {
+    const { data, error } = await supabase.functions.invoke('places', {
+      method: 'POST', body: { action: 'search', q, session },
+    });
+    if (error || !data?.configured || data.limited || data.error) return null;
+    return (data.suggestions ?? []) as PlaceSuggestion[];
+  } catch {
+    return null;
+  }
+}
+
+/** The full address of a chosen place. Also closes Google's billing session. */
+export async function placeAddress(id: string, session: string): Promise<string | null> {
+  try {
+    const { data, error } = await supabase.functions.invoke('places', {
+      method: 'POST', body: { action: 'details', id, session },
+    });
+    return error || !data?.address ? null : (data.address as string);
+  } catch {
+    return null;
+  }
+}
+
+/** The join link of an online event, for those going and those running it.
+ *  Null for everyone else, which the row policy decides. */
+export async function fetchJoinLink(eventId: string): Promise<string | null> {
+  const { data } = await supabase.from('event_links').select('join_url').eq('event_id', eventId).maybeSingle();
+  const link = (data as { join_url?: string } | null)?.join_url ?? null;
+  // The database checks it too; this one stands before Linking.openURL.
+  return link && websiteProblem(link) === null ? link : null;
+}
+
 // --- The gallery -------------------------------------------------------------
 
 export const MAX_EVENT_PHOTOS = 12;
@@ -196,7 +329,7 @@ export async function addEventPhoto(
   const url = bucket.getPublicUrl(path).data.publicUrl;
   const { data, error } = await supabase
     .from('event_photos')
-    .insert({ event_id: eventId, url, path, caption: cleanNote(caption) ?? null, position: existing.length })
+    .insert({ event_id: eventId, url, path, caption: cleanNote(caption) ?? null, position: nextPosition(existing) })
     .select('id, url, path, caption, position')
     .single();
   // The row is what makes the file a picture in this gallery. Without it the
@@ -207,6 +340,11 @@ export async function addEventPhoto(
   }
   return data as EventPhoto;
 }
+
+/** After the last one. Counting would reuse a position once a middle picture
+ *  had been removed, and the order would then depend on the database. */
+export const nextPosition = (photos: { position: number }[]) =>
+  photos.reduce((top, photo) => Math.max(top, photo.position + 1), 0);
 
 export async function removeEventPhoto(photo: EventPhoto): Promise<void> {
   const { error } = await supabase.from('event_photos').delete().eq('id', photo.id);

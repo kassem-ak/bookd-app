@@ -134,7 +134,7 @@ export function ChatScreen() {
                 {myCommunities.map((cm) => (
                   <Pressable
                     key={`community-${cm.id}`}
-                    onPress={() => { s.set('communityId', cm.id); s.set('overlay', 'communityChat'); }}
+                    onPress={() => s.openOverlay('communityChat', { communityId: cm.id })}
                     accessibilityRole="button"
                     accessibilityLabel={`Open the ${cm.sport} community thread`}
                   >

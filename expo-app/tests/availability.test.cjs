@@ -66,7 +66,7 @@ test('a closed date reads back as a human date, and rubbish does not throw', () 
 // ---- the day list ----------------------------------------------------------
 
 const MONDAY = new Date(2026, 8, 21, 6, 0);   // 21 Sep 2026 is a Monday
-const everyDay = Object.fromEntries([0, 1, 2, 3, 4, 5, 6].map((d) => [d, ['6:30 PM']]));
+const everyDay = Object.fromEntries([0, 1, 2, 3, 4, 5, 6].map((d) => [d, ['6:30 PM', '7:00 PM']]));
 
 test('a closed date is not offered at all', () => {
   const { bookableDays } = booking();
@@ -87,7 +87,7 @@ test('closing several dates removes exactly those', () => {
 
 test('a date the coach never worked anyway changes nothing', () => {
   const { bookableDays } = booking();
-  const mondaysOnly = { 0: ['6:30 PM'] };
+  const mondaysOnly = { 0: ['6:30 PM', '7:00 PM'] };
   const before = bookableDays(mondaysOnly, MONDAY).length;
   // A Wednesday, which this coach does not work.
   const after = bookableDays(mondaysOnly, MONDAY, ['2026-09-23']).length;
@@ -99,15 +99,11 @@ test('no days off is the same list as before the feature existed', () => {
   assert.equal(bookableDays(everyDay, MONDAY).length, bookableDays(everyDay, MONDAY, []).length);
 });
 
-test('a coach with no schedule is still bookable, minus their days off', () => {
+test('a coach with no schedule is not bookable, days off or not', () => {
   const { bookableDays } = booking();
-  // A null week means "not set", which the RPC treats as open. Days off must
-  // still apply, or closing a date would do nothing for exactly the coaches
-  // most likely to be new.
-  const open = bookableDays(null, MONDAY);
-  const closed = bookableDays(null, MONDAY, ['2026-09-23']);
-  assert.ok(open.length > 0);
-  assert.equal(open.length - closed.length, 1);
+  // A null week means "not set", which the booking RPC refuses.
+  assert.equal(bookableDays(null, MONDAY).length, 0);
+  assert.equal(bookableDays(null, MONDAY, ['2026-09-23']).length, 0);
 });
 
 // ---- working hours as ranges ----------------------------------------------
@@ -606,4 +602,13 @@ test('a note is trimmed and capped at what the column will take', () => {
   assert.equal(cleanNote(null), null);
   assert.equal(cleanNote('  Outdoor  '), 'Outdoor');
   assert.equal(cleanNote('x'.repeat(500)).length, MAX_NOTE_LENGTH);
+});
+
+test('a start is offered only when the hour fits inside the coach\'s hours', () => {
+  const { bookableDays } = booking();
+  // 6:30 to 8:00: starts at 6:30 and 7:00 fit, 7:30 would run past 8:00.
+  const days = bookableDays({ 0: ['6:30 PM', '7:00 PM', '7:30 PM'] }, MONDAY);
+  assert.deepEqual([...days[0].slots].sort(), ['6:30 PM', '7:00 PM']);
+  // A lone half-hour cannot hold an hour-long session.
+  assert.equal(bookableDays({ 0: ['6:30 PM'] }, MONDAY).length, 0);
 });

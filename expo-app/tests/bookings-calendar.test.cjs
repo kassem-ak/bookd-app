@@ -173,6 +173,7 @@ function calendarHelpers() {
       withdrawCancellation: async () => {}, suggestedRefundCents: () => 0,
     },
     '../components/RefundNegotiation': noop,
+    '../components/RescheduleSheet': noop,
     '../components/usePaymentConfig': { usePaymentConfig: () => ({}) },
     '../lib/payments': { paymentsOn: () => false },
     '../state/models': { initials: () => '' },

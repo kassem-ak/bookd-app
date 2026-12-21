@@ -8,13 +8,14 @@ import { getDevicePoint, GeoPoint } from '../lib/geo';
 import { fetchPeopleOnMap, MapPerson } from '../lib/queries';
 import { initials } from '../state/models';
 import { useStore } from '../state/store';
-import { alpha, useTheme } from '../theme';
+import { column } from '../components/shell';
+import { alpha, columnWidth, useTheme } from '../theme';
 
-// GYM'S stays as a curated grouping: it covers several taxonomy entries rather
+// Gym training stays as a curated grouping: it covers several taxonomy entries rather
 // than one, which is why it has its own pattern in the filter below. The rest
 // are derived from the live taxonomy at render time, so a sport an admin
 // approves becomes a filter chip without a rebuild.
-const GYMS = "GYM'S";
+const GYMS = 'GYM TRAINING';
 
 // Where the map opens when we know nothing at all: no device position and
 // nobody sharing one. Zoomed far enough out to be honest about that rather than
@@ -101,6 +102,9 @@ export function MapsScreen({ loadError, onRetry }: { loadError?: string | null; 
     }] : []),
   ];
 
+  // The card is about a pin, so it goes when the filter takes the pin away.
+  const open = shown.find((person) => person.id === selected?.id);
+
   const status = loadError ?? peopleError
     ?? (people === null ? 'Loading people…'
       : shown.length === 0
@@ -117,8 +121,11 @@ export function MapsScreen({ loadError, onRetry }: { loadError?: string | null; 
         onRecenter={me ? () => setCenter({ ...me }) : undefined}
       />
 
-      <View style={{ position: 'absolute', top: 24, left: 18, right: 18 }}>
-        <Field value={query} onChange={setQuery} placeholder="Search this area" icon="search" />
+      {/* Two views: the strip spans the window so the inner one can be centred,
+          and lets a drag that starts beside it through to the map. */}
+      <View pointerEvents="box-none" style={{ position: 'absolute', top: 24, left: 18, right: 18 }}>
+      <View pointerEvents="box-none" style={column(columnWidth.form)}>
+        <Field value={query} onChange={setQuery} placeholder="Search people or sports" icon="search" />
         <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 6 }} contentContainerStyle={{ gap: 5, alignItems: 'center' }}>
           {areaFilters.map((label, index) => (
             <Chip key={label} label={label} active={filter === label}
@@ -142,28 +149,33 @@ export function MapsScreen({ loadError, onRetry }: { loadError?: string | null; 
         )}
 
         {!me && people !== null && (
-          <Button label="Show my location" icon="map-pin" style={{ marginTop: 8 }}
-            accessibilityLabel="Open your profile to share your location"
-            onPress={() => s.set('tab', 'profile')} />
+          <Button label="Share my location" icon="map-pin" style={{ marginTop: 8 }}
+            accessibilityLabel="Share my location. Opens Edit profile"
+            onPress={() => s.openOverlay('editProfile')} />
         )}
       </View>
+      </View>
 
-      {selected && (
-        <Pressable accessibilityRole="button" accessibilityLabel={`Open ${selected.name}`}
-          onPress={() => { const id = selected.id; setSelected(null); s.openPerson(id); }}
-          style={{ position: 'absolute', left: 18, right: 18, bottom: 18, backgroundColor: c.bg, borderColor: c.line, borderWidth: 1, borderRadius: 18, padding: 14, flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-          <Avatar initials={initials(selected.name)} avatarUrl={selected.avatarUrl} size={44} radius={14} />
-          <View style={{ flex: 1 }}>
-            <Text style={[t.name, { color: c.txt }]}>{selected.name}</Text>
-            <Text style={[t.bodySm, { color: c.txt2 }]}>
-              {selected.role === 'coach' ? 'Coach' : 'Member'}{selected.sport ? ` · ${selected.sport}` : ''}
-            </Text>
-            <Text style={[t.caption, { color: c.txt3, marginTop: 2 }]}>
-              {selected.shareLevel === 'exact' ? 'Sharing a pin' : 'Sharing an approximate area (~1 km)'}
-            </Text>
+      {open && (
+        <View pointerEvents="box-none" style={{ position: 'absolute', left: 18, right: 18, bottom: 18 }}>
+          <View style={[column(columnWidth.form), { backgroundColor: c.bg, borderColor: c.line, borderWidth: 1, borderRadius: 18, padding: 14, flexDirection: 'row', alignItems: 'center', gap: 12 }]}>
+            <Pressable accessibilityRole="button" accessibilityLabel={`Open ${open.name}`}
+              onPress={() => s.openPerson(open.id)}
+              style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+              <Avatar initials={initials(open.name)} avatarUrl={open.avatarUrl} size={44} radius={14} />
+              <View style={{ flex: 1 }}>
+                <Text style={[t.name, { color: c.txt }]}>{open.name}</Text>
+                <Text style={[t.bodySm, { color: c.txt2 }]}>
+                  {open.role === 'coach' ? 'Coach' : 'Member'}{open.sport ? ` · ${open.sport}` : ''}
+                </Text>
+                <Text style={[t.caption, { color: c.txt3, marginTop: 2 }]}>
+                  {open.shareLevel === 'exact' ? 'Sharing a pin' : 'Sharing an approximate area (~1 km)'}
+                </Text>
+              </View>
+            </Pressable>
+            <IconButton icon="x" accessibilityLabel="Close" onPress={() => setSelected(null)} />
           </View>
-          <IconButton icon="x" accessibilityLabel="Close" onPress={() => setSelected(null)} />
-        </Pressable>
+        </View>
       )}
     </View>
   );

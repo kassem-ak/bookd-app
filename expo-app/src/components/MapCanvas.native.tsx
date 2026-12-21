@@ -1,11 +1,11 @@
-import React, { useEffect, useRef } from 'react';
-import { Pressable, Text, View } from 'react-native';
+import React, { useEffect, useRef, useState } from 'react';
+import { View } from 'react-native';
 import Constants from 'expo-constants';
 import MapView, { Marker, PROVIDER_GOOGLE } from 'react-native-maps';
 import { useTheme } from '../theme';
 import { IconButton } from './ui';
 import type { MapCanvasProps } from './MapCanvas';
-import { TileMap } from './TileMap';
+import { MapMarker, TileMap } from './TileMap';
 
 export type { MapMarker } from './TileMap';
 
@@ -58,21 +58,20 @@ export function MapCanvas(props: MapCanvasProps) {
 }
 
 function GoogleMap({ center, markers, initialZoom = 13, onRecenter }: MapCanvasProps) {
-  const { c, t } = useTheme();
+  const { c } = useTheme();
   const map = useRef<MapView>(null);
 
   // Follow an externally chosen centre -- the user tapping "my location" --
-  // without fighting them while they pan, which is why this keys on the value
-  // rather than running on every render.
-  const centerKey = `${center.latitude},${center.longitude}`;
+  // without fighting them while they pan, which is why this keys on the object
+  // the screen chose rather than running on every render.
   const first = useRef(true);
   useEffect(() => {
     if (first.current) {
       first.current = false;
       return; // initialRegion already placed it
     }
-    map.current?.animateCamera({ center }, { duration: 400 });
-  }, [centerKey, center]);
+    map.current?.animateCamera({ center, zoom: initialZoom }, { duration: 400 });
+  }, [center, initialZoom]);
 
   return (
     <View style={{ flex: 1 }}>
@@ -94,16 +93,7 @@ function GoogleMap({ center, markers, initialZoom = 13, onRecenter }: MapCanvasP
         toolbarEnabled={false}
         // Google draws its own required attribution; nothing to add.
       >
-        {markers.map((marker) => (
-          <Marker
-            key={marker.key}
-            coordinate={marker.point}
-            onPress={marker.onPress}
-            tracksViewChanges={false}
-          >
-            {marker.render()}
-          </Marker>
-        ))}
+        {markers.map((marker) => <Pin key={marker.key} marker={marker} />)}
       </MapView>
 
       {onRecenter && (
@@ -114,5 +104,27 @@ function GoogleMap({ center, markers, initialZoom = 13, onRecenter }: MapCanvasP
       {/* No zoom buttons: pinch is the native gesture, and duplicating it in
           chrome would be web habit imported onto a phone. */}
     </View>
+  );
+}
+
+/** Google draws a pin once and keeps the picture. Redrawing every pin all the
+ *  time is slow, so each one is only watched while its photo is arriving. */
+function Pin({ marker }: { marker: MapMarker }) {
+  const [settling, setSettling] = useState(true);
+  useEffect(() => {
+    // ponytail: a fixed wait; a photo slower than this shows as initials until
+    // the map is opened again. Avatar would need an onLoad to do better.
+    const id = setTimeout(() => setSettling(false), 4000);
+    return () => clearTimeout(id);
+  }, []);
+  return (
+    <Marker
+      coordinate={marker.point}
+      onPress={marker.onPress}
+      accessibilityLabel={marker.label}
+      tracksViewChanges={settling}
+    >
+      {marker.render()}
+    </Marker>
   );
 }

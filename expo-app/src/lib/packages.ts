@@ -1,5 +1,5 @@
 import { currentAppUserId } from './session';
-import { fulfilmentSchemaReady, markFulfilmentSchemaMissing } from './schema';
+import { fulfilmentSchemaReady } from './schema';
 import { supabase } from './supabase';
 
 // What is left of a package, and booking several of its sessions at once.
@@ -33,6 +33,10 @@ export type PackageProgress = {
   /** Its time has passed and neither of you has said it happened yet. */
   awaitingConfirmation: number;
   remaining: number;
+  /** What the server makes of the latest purchase: 'live' can be spent,
+   *  'on_hold' waits on a cancellation, 'used' and 'cancelled' are over and
+   *  booking it again buys it again. Absent before the purchases migration. */
+  state?: 'live' | 'on_hold' | 'used' | 'cancelled';
 };
 
 /** One session of a package: when, and which slot of the coach's day it is. */
@@ -44,14 +48,6 @@ export type SessionSlot = {
   label: string;
 };
 
-// Same story as the confirmation stamps in bookings.ts: the view gains a
-// column with the migration, and selecting it before that refuses the whole
-// query rather than degrading. Until then the packs read exactly as they did.
-const PROGRESS_COLUMNS_BASE =
-  'package_id, client_id, coach_id, total, pending, booked, taken, remaining';
-const PROGRESS_COLUMNS_WITH_AWAITING =
-  'package_id, client_id, coach_id, total, pending, booked, taken, awaiting_confirmation, remaining';
-
 type ProgressRow = {
   package_id: string;
   client_id: string;
@@ -60,8 +56,9 @@ type ProgressRow = {
   pending: number;
   booked: number;
   taken: number;
-  awaiting_confirmation: number | null;
+  awaiting_confirmation?: number | null;
   remaining: number;
+  state?: PackageProgress['state'];
 };
 
 const toProgress = (row: ProgressRow, withName: string): PackageProgress => ({
@@ -75,6 +72,7 @@ const toProgress = (row: ProgressRow, withName: string): PackageProgress => ({
   taken: row.taken,
   awaitingConfirmation: row.awaiting_confirmation ?? 0,
   remaining: row.remaining,
+  state: row.state,
 });
 
 /** Names for the other party, in one round trip rather than one each. */
@@ -89,16 +87,9 @@ async function namesFor(ids: string[]): Promise<Map<string, string>> {
 
 /** The packages this account has bought, and what is left of each. */
 async function readProgress(column: 'client_id' | 'coach_id', me: string) {
-  const read = (columns: string) =>
-    supabase.from('package_progress').select(columns).eq(column, me);
-  let { data, error } = await read(
-    fulfilmentSchemaReady() ? PROGRESS_COLUMNS_WITH_AWAITING : PROGRESS_COLUMNS_BASE,
-  );
-  // 42703 is "column does not exist" -- the migration has not run here yet.
-  if (error && error.code === '42703') {
-    markFulfilmentSchemaMissing();
-    ({ data, error } = await read(PROGRESS_COLUMNS_BASE));
-  }
+  // Every column, so the view's later columns arrive when their migration has
+  // run and are simply absent before it.
+  const { data, error } = await supabase.from('package_progress').select('*').eq(column, me);
   if (error) throw error;
   return (data ?? []) as unknown as ProgressRow[];
 }
@@ -386,6 +377,15 @@ export type RefundOffer = {
  *  Ordered by `seq` rather than `created_at`: that column defaults to now(),
  *  which is the transaction's start time, so two offers written in one
  *  transaction tie and "the latest" becomes whichever came back first. */
+/** The most a refund through BOOK'D can be: what it still holds for this
+ *  pack. Null when the pack was paid directly (nothing to send back), and on a
+ *  database without the function yet, which reads the same way. */
+export async function fetchRefundLimit(requestId: string): Promise<number | null> {
+  const { data, error } = await supabase.rpc('pack_refund_limit', { p_request: requestId });
+  if (error) return null;
+  return typeof data === 'number' ? data : null;
+}
+
 export async function fetchRefundOffers(requestId: string): Promise<RefundOffer[]> {
   const me = await currentAppUserId();
   const { data, error } = await supabase

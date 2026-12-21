@@ -68,7 +68,9 @@ const OFF: Capabilities = {
 async function callGwin<T>(body: Record<string, unknown>): Promise<T> {
   await ensureAppSession();
   const { data, error } = await supabase.functions.invoke('gwin', { method: 'POST', body });
-  if (error) throw error;
+  // Refusals ("Did you mean Football?") arrive as a non-2xx reply, whose body
+  // the client keeps out of `error.message`.
+  if (error) throw new Error((await (error as { context?: Response }).context?.json?.().catch(() => null))?.error ?? error.message);
   if (data && typeof data === 'object' && 'error' in data) {
     throw new Error(String((data as { error: unknown }).error));
   }

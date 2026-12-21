@@ -46,15 +46,12 @@ function projectId(): string | undefined {
 /**
  * Registers this device for the signed-in account.
  *
- * Takes the app user id rather than looking it up: the caller has just loaded
- * the profile, and importing the lookup would close a cycle
- * (session -> push -> bookings -> session) whose resolution order Metro does
- * not guarantee. The row is keyed by token, so the
- * upsert also covers the case that matters most: the same device signing in as
- * a different account. Without it the old row would still be there and the
- * previous account's notifications would keep arriving on this phone.
+ * The server takes the account from the session, so the id the caller passes
+ * is not needed. The row is keyed by token, so the same device signing in as a
+ * different account moves it, and the previous account's notifications stop
+ * arriving on this phone.
  */
-export async function registerPushToken(appUserId: string): Promise<boolean> {
+export async function registerPushToken(_appUserId?: string): Promise<boolean> {
   if (!supported) return false;
   const id = projectId();
   if (!id) return false;
@@ -81,10 +78,9 @@ export async function registerPushToken(appUserId: string): Promise<boolean> {
     const { data: token } = await Notifications.getExpoPushTokenAsync({ projectId: id });
     if (!token) return false;
 
-    const { error } = await supabase.from('push_tokens').upsert(
-      { token, user_id: appUserId, platform: Platform.OS, last_seen_at: new Date().toISOString() },
-      { onConflict: 'token' },
-    );
+    // Through a function rather than an upsert: a token still held by the
+    // previous account on this phone is a row this account may not update.
+    const { error } = await supabase.rpc('register_push_token', { p_token: token, p_platform: Platform.OS });
     if (error) throw error;
     return true;
   } catch (error) {

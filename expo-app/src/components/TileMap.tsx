@@ -83,6 +83,16 @@ function unproject(x: number, y: number, zoom: number): GeoPoint {
   };
 }
 
+/** The centre after a drag of `dx`, `dy` pixels that began with the map on
+ *  `from`. */
+export function dragged(from: GeoPoint, dx: number, dy: number, zoom: number): GeoPoint {
+  const origin = project(from, zoom);
+  const scale = TILE * 2 ** zoom;
+  // Round the world sideways; stop at the poles.
+  const x = (((origin.x - dx) % scale) + scale) % scale;
+  return unproject(x, Math.max(0, Math.min(scale, origin.y - dy)), zoom);
+}
+
 /** The zoom at which every point fits inside a box of `width` x `height`. */
 export function zoomToFit(points: GeoPoint[], width: number, height: number, fallback = 13) {
   if (points.length < 2 || width <= 0 || height <= 0) return fallback;
@@ -122,24 +132,24 @@ export function TileMap({ center, markers, initialZoom = 13, onRecenter }: {
   const live = useRef({ focus, zoom, size });
   live.current = { focus, zoom, size };
 
-  // Follow an externally chosen centre (the user tapping "my location"), but
-  // never yank the map back while they are panning.
-  const centerKey = `${center.latitude},${center.longitude}`;
-  const lastCenter = useRef(centerKey);
+  // Follow an externally chosen centre. Keyed on the object, not its numbers:
+  // tapping "my location" twice asks for the same place again, and the map may
+  // have been dragged away in between.
   useEffect(() => {
-    if (lastCenter.current === centerKey) return;
-    lastCenter.current = centerKey;
     setFocus(center);
-  }, [centerKey, center]);
+    setZoom(initialZoom);
+  }, [center, initialZoom]);
 
+  // Where the map was when the finger went down. A gesture's dx and dy are
+  // measured from there, so adding them to where the map is now counted every
+  // earlier move again and threw it across the world.
+  const grabbed = useRef(center);
   const pan = useMemo(() => PanResponder.create({
     onStartShouldSetPanResponder: () => false,
     onMoveShouldSetPanResponder: (_event, gesture) => Math.hypot(gesture.dx, gesture.dy) > 4,
-    onPanResponderMove: (_event, gesture) => {
-      const { focus: from, zoom: z } = live.current;
-      const origin = project(from, z);
-      setFocus(unproject(origin.x - gesture.dx, origin.y - gesture.dy, z));
-    },
+    onPanResponderGrant: () => { grabbed.current = live.current.focus; },
+    onPanResponderMove: (_event, gesture) =>
+      setFocus(dragged(grabbed.current, gesture.dx, gesture.dy, live.current.zoom)),
   }), []);
 
   const onLayout = (event: LayoutChangeEvent) => {

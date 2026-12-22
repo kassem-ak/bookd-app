@@ -111,8 +111,8 @@ begin
       end loop;
     end if;
   end loop;
-  if v_n < 48 then
-    raise exception 'FAIL only % admin functions found; expected 48 (32 edited, 16 already on active_admin)', v_n;
+  if v_n < 47 then
+    raise exception 'FAIL only % admin functions found; expected 47 (32 edited, 15 already on active_admin; the old admin_propose_rates overload is gone)', v_n;
   end if;
   v_log := v_log || format(' functions=%s uncallable=%s', v_n, v_skip);
   v_pass := v_pass + 1;

@@ -124,7 +124,7 @@ export async function fetchEvent(eventId: string): Promise<EventDetail | null> {
 export async function updateEvent(
   eventId: string,
   changes: Partial<Pick<EventDetail,
-    'title' | 'whenLabel' | 'location' | 'description' | 'coverUrl'
+    'title' | 'whenLabel' | 'startsAt' | 'location' | 'description' | 'coverUrl'
     | 'privacy' | 'invitePolicy' | 'feeCents'>>,
 ): Promise<void> {
   const fields: Record<string, unknown> = {};
@@ -134,6 +134,7 @@ export async function updateEvent(
     fields.title = title;
   }
   if (changes.whenLabel !== undefined) fields.when_label = changes.whenLabel.trim() || null;
+  if (changes.startsAt) fields.starts_at = changes.startsAt;
   if (changes.location !== undefined) fields.location = changes.location.trim() || 'TBD';
   if (eventSchemaReady()) {
     if (changes.description !== undefined) fields.description = cleanNote(changes.description) ?? null;

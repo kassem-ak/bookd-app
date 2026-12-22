@@ -66,6 +66,28 @@ export function beirutInstant(date: string, slot: string): string {
   return new Date(Date.UTC(year, month - 1, day, hour - beirutOffsetHours(year, month - 1, day), minute)).toISOString();
 }
 
+/** The other way: an instant as its Beirut day (yyyy-mm-dd) and slot label. */
+export function beirutParts(iso: string): { date: string; time: string } | null {
+  const at = Date.parse(iso);
+  if (Number.isNaN(at)) return null;
+  let local = new Date(at + 3 * 3600_000);
+  if (beirutOffsetHours(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate()) === 2) {
+    local = new Date(at + 2 * 3600_000);
+  }
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const hour = local.getUTCHours();
+  return {
+    date: `${local.getUTCFullYear()}-${pad(local.getUTCMonth() + 1)}-${pad(local.getUTCDate())}`,
+    time: `${hour % 12 || 12}:${pad(local.getUTCMinutes())} ${hour < 12 ? 'AM' : 'PM'}`,
+  };
+}
+
+/** "Sat 4 Jan" for a yyyy-mm-dd day. */
+export function dayLabel(key: string) {
+  const [year, month, day] = key.split('-').map(Number);
+  return new Date(year, month - 1, day).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+}
+
 /** A local `YYYY-MM-DD` key's weekday, 0=Mon..6=Sun like `coach_availability`. */
 export function weekdayOf(key: string): number {
   const [year, month, day] = key.split('-').map(Number);

@@ -5,7 +5,9 @@
 --    losing admin rights or being deleted. A row change that leaves no admin
 --    able to act (active_admin) is now refused too: clearing is_admin,
 --    deleting, soft-deleting, banning, pausing or suspending the last working
---    admin. The old any-state checks and their messages are kept.
+--    admin. The old any-state checks and their messages are kept. Changes that
+--    could reduce the admins take one advisory lock first, so two at once
+--    cannot both pass.
 -- 2. geo_allowed let any non-banned admin past the region block. It now asks
 --    active_admin, so a suspended or paused admin is checked like everyone
 --    else. current_app_user already refused suspended users, so this mostly
@@ -35,6 +37,17 @@ begin
                     and (new.account_state = 'active'
                          or (new.account_state = 'suspended' and new.suspended_until <= now()));
   end if;
+
+  -- Two transactions each taking away a different admin would each see the
+  -- other admin still there and both commit. Any change that could reduce the
+  -- admins waits for the others; under read committed the checks below then
+  -- see what the earlier one committed.
+  if (v_was_working and not coalesce(v_is_working, false))
+     or (old.is_admin and (tg_op = 'DELETE' or new.is_admin is distinct from true
+                           or new.deleted_at is not null)) then
+    perform pg_advisory_xact_lock(hashtext('guard_last_admin'));
+  end if;
+
   if v_was_working and not coalesce(v_is_working, false)
      and not exists (select 1 from users where is_admin and id <> old.id and active_admin(id)) then
     raise exception 'refusing to take away the last working platform administrator'

@@ -7,12 +7,11 @@ import { paymentsOn } from '../lib/payments';
 import {
   Button, Card, Chip, Field, FormSheet, Icon, IconButton, Row, SectionHeading, VoltButton,
 } from '../components/ui';
-import { dateKey, monthCells, MONTH_NAMES } from '../lib/calendarGrid';
+import { beirutInstant, dateKey, monthCells, MONTH_NAMES, SESSION_MINUTES, weekdayOf } from '../lib/calendarGrid';
 import { coachPackageOptions } from '../state/models';
-import { fetchCoachAvailability } from '../lib/queries';
+import { fetchCoachAvailability, fetchCoachBusyTimes } from '../lib/queries';
 import { analyticsErrorCode, track } from '../lib/analytics';
-import * as D from '../state/sampleData';
-import { fetchBlackouts } from '../lib/availability';
+import { fetchBlackouts, noteKey, SlotNotes } from '../lib/availability';
 import {
   bookPackageSessions, CancellationStatus, fetchCancellations, fetchMyPackages, isOpenRequest,
   PackageCancellation,
@@ -50,14 +49,20 @@ const minutesInto = (slot: string) => {
   return hour * 60 + Number(match[2]);
 };
 
+/** Slots by weekday. Named days rather than `Record<number, …>`, which a whole
+ *  `{ week, notes }` answer also satisfies -- and did, leaving every day empty. */
+export type WeekSlots = { [day in 0 | 1 | 2 | 3 | 4 | 5 | 6]?: string[] };
+
 export type BookableDay = { date: string; day: string; dow: string; slots: string[] };
 
 /** The days this coach can actually be booked on, from today forward.
  *
  *  `week` is keyed 0=Mon..6=Sun, the same as `coach_availability.weekday` and
  *  the same as the server's `extract(isodow) - 1`. A null week means the coach
- *  has not set a schedule, which the booking RPC treats as open — so we offer
- *  every day at suggested times rather than hiding the coach.
+ *  has not set their hours, and then nothing is bookable: the server refuses it.
+ *
+ *  `taken` is the coach's other sessions as epoch milliseconds. A session takes
+ *  an hour, so a time within the hour of one is not offered.
  *
  *  Today keeps only slots still ahead: the server accepts today, but offering
  *  a 6:30 AM session at 8 PM is offering something that cannot happen.
@@ -66,10 +71,16 @@ export type BookableDay = { date: string; day: string; dow: string; slots: strin
  *  refuses them too -- this is so the client does not offer a day that would be
  *  refused, not the thing that makes the refusal true. */
 export function bookableDays(
-  week: Record<number, string[]> | null,
+  week: WeekSlots | null,
   now: Date = new Date(),
   closed: string[] = [],
+  taken: number[] = [],
 ): BookableDay[] {
+  if (!week) return [];
+  const clash = (key: string, slot: string) => {
+    const at = Date.parse(beirutInstant(key, slot));
+    return taken.some((other) => Math.abs(other - at) < SESSION_MINUTES * 60_000);
+  };
   const off = new Set(closed);
   const out: BookableDay[] = [];
   const start = new Date(now);
@@ -81,7 +92,12 @@ export function bookableDays(
     const key = localDay(date);
     if (off.has(key)) continue;
     const weekday = (date.getDay() + 6) % 7;
-    let slots = byTime(week ? week[weekday] ?? [] : D.slotDefs);
+    // Hours are stored as half-hour starts, and a session takes an hour, so a
+    // start needs the next half-hour offered too: 9:30 is not offered when the
+    // coach stops at 10. The server applies the same rule.
+    const offered = week[weekday as keyof WeekSlots] ?? [];
+    const starts = new Set(offered.map(minutesInto));
+    let slots = byTime(offered).filter((slot) => starts.has(minutesInto(slot) + 30) && !clash(key, slot));
     if (i === 0) slots = slots.filter((slot) => minutesInto(slot) > elapsed);
     if (!slots.length) continue;
     out.push({
@@ -122,12 +138,19 @@ export function BookingOverlay() {
   // one that decides what the screen offers.
   const [packStatus, setPackStatus] = React.useState<Map<string, CancellationStatus>>(new Map());
   const [askingCancel, setAskingCancel] = React.useState(false);
+  // Shown inside the sheet: the bar behind it is covered.
+  const [cancelError, setCancelError] = React.useState<string | null>(null);
   const [cancelReason, setCancelReason] = React.useState('');
   const [usageLoading, setUsageLoading] = React.useState(true);
   // undefined while the coach's schedule is still loading, null once we know
   // they have not set one.
-  const [week, setWeek] = React.useState<Record<number, string[]> | null | undefined>(undefined);
+  const [week, setWeek] = React.useState<WeekSlots | null | undefined>(undefined);
   const [closed, setClosed] = React.useState<string[]>([]);
+  const [taken, setTaken] = React.useState<number[]>([]);
+  // The coach's word on a time ("bring a mat"), keyed by weekday and slot.
+  const [notes, setNotes] = React.useState<SlotNotes>({});
+  // What was just booked, every date of it, for the page that says so.
+  const [bookedList, setBookedList] = React.useState<[string, string][]>([]);
   // The time sheet opens on tapping a day, so a day tap is one decision
   // rather than two separate lists to hunt through.
   const [pickingTime, setPickingTime] = React.useState(false);
@@ -191,11 +214,16 @@ export function BookingOverlay() {
       },
       () => { if (live) { setOpenRequest(null); setPackStatus(new Map()); } },
     );
-    // A schedule we cannot read must not hide the coach: fall back to the
-    // open-coach offering, which is what the server would accept anyway.
+    // A schedule we cannot read offers nothing, and says to message them;
+    // null is kept for "has not set hours", which is a different sentence.
     fetchCoachAvailability(personId).then(
-      (rows) => { if (live) setWeek(rows); },
-      () => { if (live) setWeek(null); },
+      (rows) => { if (live) { setWeek(rows ? rows.week : null); setNotes(rows?.notes ?? {}); } },
+      () => { if (live) { setWeek({}); setNotes({}); } },
+    );
+    // Times already taken with this coach. Only instants come back, never who.
+    fetchCoachBusyTimes(personId).then(
+      (times) => { if (live) setTaken(times); },
+      () => { if (live) setTaken([]); },
     );
     // Days off are a second, independent read. A failure here must not hide the
     // coach: the RPC refuses a closed date anyway, so the worst case is an
@@ -208,8 +236,8 @@ export function BookingOverlay() {
   }, [personId]);
 
   const days = React.useMemo(
-    () => (week === undefined ? [] : bookableDays(week, new Date(), closed)),
-    [week, closed],
+    () => (week === undefined ? [] : bookableDays(week, new Date(), closed, taken)),
+    [week, closed, taken],
   );
   const bookDate = useStore((state) => state.bookDate);
   const bookSlot = useStore((state) => state.bookSlot);
@@ -240,6 +268,7 @@ export function BookingOverlay() {
   }, [owned, personId]);
 
   const chosen = days.find((entry) => entry.date === bookDate) ?? null;
+  const noteFor = (date: string, slot: string) => notes[noteKey(weekdayOf(date), slot)];
   // Which days are bookable, by their local key. bookableDays has already
   // applied the weekly hours, the days off and today's elapsed slots, so the
   // calendar colours itself from the same answer the server would give.
@@ -274,7 +303,7 @@ export function BookingOverlay() {
     if (state.bookSlot !== slot) state.set('bookSlot', slot);
   }, [days]);
 
-  if (!p) return <MissingSubject title="Book a session" message="This coach is no longer available." onBack={s.backToPerson} />;
+  if (!p) return <MissingSubject title="Book a session" message="This coach is no longer available." onBack={s.closeOverlay} />;
 
   // Every chosen session in one call. A loop of single bookings would leave
   // somebody with four of the five they picked and no way to tell which one
@@ -292,6 +321,7 @@ export function BookingOverlay() {
       track('booking_confirmed', { booking_type: 'package', sessions: count });
       setBookingQuote({ redeeming, dueNow });
       setBookedMany(true);
+      setBookedList(picked);
       setChosenSlots({});
       // bookedId null: the panel must not load a stale single-booking subject.
       useStore.setState({ booked: true, bookedId: null });
@@ -315,7 +345,10 @@ export function BookingOverlay() {
   // is the same dead end for as long as it lasts.
   const spendable = (packageId: string | null | undefined) => {
     if (!packageId) return false;
-    if ((owned?.get(packageId)?.remaining ?? 0) <= 0) return false;
+    const mine = owned?.get(packageId);
+    if ((mine?.remaining ?? 0) <= 0) return false;
+    // The server's own word on the latest purchase, where it gives one.
+    if (mine?.state) return mine.state === 'live';
     const status = packStatus.get(packageId);
     return !(status && (status === 'approved' || isOpenRequest(status)));
   };
@@ -335,7 +368,9 @@ export function BookingOverlay() {
   const usageKnown = !selectedPkg?.packageId || owned !== null;
   const payKind = selectedPkg?.packageId ? 'package' : 'session';
   const takesPayment = paymentsOn(paymentConfig, payKind);
-  const held = selectedPkg?.packageId ? owned?.get(selectedPkg.packageId) : undefined;
+  // A pack that is used up or cancelled is bought again at today's price, so
+  // only one that can still be spent counts as already paid for.
+  const held = spendable(selectedPkg?.packageId) ? owned?.get(selectedPkg!.packageId!) : undefined;
   const total = held?.total ?? selectedPkg?.sessions ?? 0;
   const remaining = held ? held.remaining : total;
   // Already bought means already paid for. Booking more of it costs nothing.
@@ -379,8 +414,14 @@ export function BookingOverlay() {
               <Text style={[t.overlayTitle, { fontSize: 24, color: c.txt, marginTop: 18 }]}>You are booked!</Text>
               <Text style={[t.bodyLg, { color: c.txt2, marginTop: 8, textAlign: 'center' }]}>
                 {selectedPkg.name} with {p.name.split(' ')[0]}
-                {bookDate ? ` · ${bookingDayLabel(bookDate)}` : ''}{bookSlot ? ` · ${bookSlot}` : ''}
+                {bookedList.length === 0 && bookDate ? ` · ${bookingDayLabel(bookDate)}` : ''}
+                {bookedList.length === 0 && bookSlot ? ` · ${bookSlot}` : ''}
               </Text>
+              {bookedList.map(([date, slot]) => (
+                <Text key={date} style={[t.bodySm, { color: c.txt2, marginTop: 4, textAlign: 'center' }]}>
+                  {bookingDayLabel(date)} · {slot}
+                </Text>
+              ))}
               {bookingQuote && (
                 <Text style={[t.bodySm, { color: c.txt3, marginTop: 8, textAlign: 'center' }]}>
                   {bookingQuote.redeeming
@@ -409,7 +450,7 @@ export function BookingOverlay() {
 
   return (
     <OverlayScaffold
-      header={<OverlayHeader title="Book a session" onBack={s.backToPerson} subtitle={p.name} />}
+      header={<OverlayHeader title="Book a session" onBack={s.closeOverlay} subtitle={p.name} />}
       bottomBar={
         <View style={{ backgroundColor: c.bg, borderTopColor: c.line, borderTopWidth: 1, padding: 16 }}>
           <Row style={{ justifyContent: 'space-between', marginBottom: 2 }}>
@@ -490,7 +531,8 @@ export function BookingOverlay() {
             const sel = activePkg ? true : s.bookPkg === i;
             const mine = pk.packageId ? owned?.get(pk.packageId) : undefined;
             return (
-              <Pressable key={pk.name} onPress={() => {
+              <Pressable key={pk.name} accessibilityRole="radio" aria-checked={sel}
+                accessibilityState={{ checked: sel }} onPress={() => {
                 s.set('bookPkg', i);
                 // Sessions chosen for the last pack do not belong to this
                 // one, and may be more than it has left.
@@ -499,8 +541,8 @@ export function BookingOverlay() {
                 track('package_selected', { package_index: i, sessions: pk.sessions });
               }}>
                 <Card background={sel ? alpha(c.volt, 0.1) : c.surface} borderColor={sel ? c.volt : c.line} style={{ padding: 14 }}>
-                  <Row style={{ justifyContent: 'space-between' }}>
-                    <View>
+                  <Row style={{ justifyContent: 'space-between' }} gap={10}>
+                    <View style={{ flex: 1 }}>
                       <Text style={[t.name, { color: c.txt }]}>{pk.name}</Text>
                       <Text style={[t.bodySm, { color: c.txt2, marginTop: 1 }]}>
                         {mine
@@ -526,7 +568,7 @@ export function BookingOverlay() {
                           )}
                         </>
                       ) : (
-                        <Text style={[t.price, { color: c.accent }]}>${pk.price}</Text>
+                        <Text style={[t.price, { color: c.accent }]}>{Number(pk.price) > 0 ? `$${pk.price}` : 'Ask'}</Text>
                       )}
                     </View>
                   </Row>
@@ -548,7 +590,7 @@ export function BookingOverlay() {
           ) : (
             <Button label="Request cancellation" icon="x-circle" tone="danger" style={{ marginTop: 12 }}
               accessibilityLabel="Request cancellation of this package"
-              onPress={() => { setCancelReason(''); setBookingError(null); setAskingCancel(true); }} />
+              onPress={() => { setCancelReason(''); setCancelError(null); setAskingCancel(true); }} />
           )
         )}
 
@@ -566,7 +608,7 @@ export function BookingOverlay() {
                 const packageId = selectedPkg?.packageId;
                 if (!packageId) return;
                 setBookingMany(true);
-                setBookingError(null);
+                setCancelError(null);
                 void (async () => {
                   try {
                     await requestCancellation(p.id, packageId, cancelReason);
@@ -578,7 +620,7 @@ export function BookingOverlay() {
                     setAskingCancel(false);
                   } catch (error) {
                     track('write_failed', { error_code: analyticsErrorCode(error) });
-                    setBookingError(errorMessage(error));
+                    setCancelError(errorMessage(error));
                   } finally { setBookingMany(false); }
                 })();
               }} />
@@ -595,6 +637,7 @@ export function BookingOverlay() {
           </Text>
           <Field value={cancelReason} onChange={setCancelReason} label="Why, optionally"
             placeholder="Moving away, injured, changed plans" />
+          {cancelError ? <Text accessibilityRole="alert" style={[t.bodySm, { color: c.danger }]}>{cancelError}</Text> : null}
         </FormSheet>
 
         <SectionHeading style={{ marginTop: 22, marginBottom: 11 }}>Pick a day</SectionHeading>
@@ -603,7 +646,9 @@ export function BookingOverlay() {
         ) : days.length === 0 ? (
           <Card style={{ padding: 14 }}>
             <Text style={[t.bodySm, { color: c.txt2 }]}>
-              {p.name.split(' ')[0]} has no bookable times in the next four weeks. Message them to arrange a session.
+              {week === null
+                ? `${p.name.split(' ')[0]} has not set their hours yet. Message them to arrange a session.`
+                : `${p.name.split(' ')[0]} has no bookable times in the next four weeks. Message them to arrange a session.`}
             </Text>
           </Card>
         ) : (
@@ -700,6 +745,9 @@ export function BookingOverlay() {
                     <View style={{ flex: 1 }}>
                       <Text style={[t.name, { color: c.txt }]}>{bookingDayLabel(date)}</Text>
                       <Text style={[t.bodySm, { color: c.txt2, marginTop: 1 }]}>{slot}</Text>
+                      {noteFor(date, slot) ? (
+                        <Text style={[t.caption, { color: c.txt3, marginTop: 2 }]}>{noteFor(date, slot)}</Text>
+                      ) : null}
                     </View>
                     <Pressable accessibilityRole="button"
                       accessibilityLabel={'Remove ' + bookingDayLabel(date) + ' ' + slot}
@@ -723,9 +771,12 @@ export function BookingOverlay() {
                 onPress={() => setPickingTime(true)} style={{ marginTop: 14 }}>
                 <Card background={alpha(c.volt, 0.1)} borderColor={c.volt} style={{ padding: 14 }}>
                   <Row style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-                    <View>
+                    <View style={{ flex: 1 }}>
                       <Text style={[t.name, { color: c.txt }]}>{bookingDayLabel(bookDate)}</Text>
                       <Text style={[t.bodySm, { color: c.txt2, marginTop: 1 }]}>{bookSlot}</Text>
+                      {noteFor(bookDate, bookSlot) ? (
+                        <Text style={[t.caption, { color: c.txt3, marginTop: 2 }]}>{noteFor(bookDate, bookSlot)}</Text>
+                      ) : null}
                     </View>
                     <Text style={[t.label, { color: c.accent }]}>Change</Text>
                   </Row>
@@ -733,14 +784,6 @@ export function BookingOverlay() {
               </Pressable>
             ) : null}
 
-            {/* An open coach is a coach who never set their hours. The server
-                accepts any time for them, so say these are suggestions rather
-                than implying a schedule that does not exist. */}
-            {week === null && (
-              <Text style={[t.caption, { color: c.txt3, marginTop: 10 }]}>
-                {p.name.split(' ')[0]} has not published a schedule. These are suggested times — confirm the exact time with them.
-              </Text>
-            )}
           </>
         )}
 
@@ -774,6 +817,9 @@ export function BookingOverlay() {
               );
             })}
           </Row>
+          {(chosen ? chosen.slots : []).filter((slot) => noteFor(chosen!.date, slot)).map((slot) => (
+            <Text key={slot} style={[t.caption, { color: c.txt2 }]}>{slot}: {noteFor(chosen!.date, slot)}</Text>
+          ))}
         </FormSheet>
       </View>
     </OverlayScaffold>

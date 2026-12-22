@@ -1,3 +1,4 @@
+import { createContext, useContext, useEffect, useMemo, useRef } from 'react';
 import { create } from 'zustand';
 import { analyticsErrorCode, track } from '../lib/analytics';
 import {
@@ -6,15 +7,18 @@ import {
   checkoutShopOrder as checkoutShopOrderRemote,
   createBooking as createBookingRemote,
   createCommunity as createCommunityRemote,
-  createEvent as createEventRemote,
-  EventKind,
+  fetchPerson,
   leaveCommunity as leaveCommunityRemote,
   setEventAttendance,
   submitShopRegistration as submitShopRegistrationRemote,
-  suggestEvent as suggestEventRemote,
 } from '../lib/queries';
+import {
+  createEvent as createEventRemote, draftProblem, EMPTY_EVENT_DRAFT, EventDraft,
+  suggestEvent as suggestEventRemote,
+} from '../lib/events';
 import { requestMembership as requestMembershipRemote } from '../lib/communities';
 import { CommunityDraft, EMPTY_COMMUNITY_DRAFT } from '../components/CommunityFields';
+import { beirutInstant } from '../lib/calendarGrid';
 import { requestSport as requestSportRemote } from '../lib/gwin';
 import {
   Cert,
@@ -41,13 +45,16 @@ import {
 import { blockUser, fetchBlockedUsers, unblockUser } from '../lib/moderation';
 import { fetchFollowedIds, followPerson, unfollowPerson } from '../lib/social';
 import { RsvpRef, rsvpSubject } from './courtsData';
+import {
+  clearFrames, dropSubject, Frame, Leaving, popFrame, pushFrame, replaceFrame, Subjects,
+} from './overlayStack';
 import * as D from './sampleData';
 
 const EXPLICIT = ['sex', 'sexual', 'sexy', 'nude', 'naked', 'nsfw', 'xxx', 'porn', 'escort', 'erotic', 'onlyfans', 'hookup', 'fetish'];
-export const isExplicit = (t: string) => {
-  const l = t.toLowerCase();
-  return EXPLICIT.some((w) => l.includes(w));
-};
+// Whole words: matching inside words refused "Essex" and "unisex". The server
+// screens the saved text again and only ever flags it for a person to review.
+const EXPLICIT_WORD = new RegExp(`(^|[^\\p{L}\\p{N}])(${EXPLICIT.join('|')})(?=$|[^\\p{L}\\p{N}])`, 'iu');
+export const isExplicit = (t: string) => EXPLICIT_WORD.test(t);
 
 // weekly schedule time options (5:00 AM .. 10:30 PM)
 export const SCHED_TIMES: string[] = (() => {
@@ -64,27 +71,7 @@ const byTime = (slots: string[]) => [...slots].sort((a, b) => SCHED_TIMES.indexO
 const randCode = () =>
   Array.from({ length: 4 }, () => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[Math.floor(Math.random() * 30)]).join('');
 
-// The day picker offers the next six real days. It used to be six frozen dates
-// copied off the design board, so every event a user created was stamped with a
-// day that had nothing to do with when it actually happened.
-export type EventDayOption = { label: string; date: Date };
-export const eventDayOptions = (from: Date = new Date()): EventDayOption[] =>
-  Array.from({ length: 6 }, (_, i) => {
-    const date = new Date(from);
-    date.setDate(from.getDate() + i + 1);
-    date.setHours(0, 0, 0, 0);
-    const dow = date.toLocaleDateString(undefined, { weekday: 'short' });
-    const mon = date.toLocaleDateString(undefined, { month: 'short' });
-    return { label: `${dow} ${date.getDate()} ${mon}`, date };
-  });
-
 const canModerateRole = (role: CommunityRole) => role === 'ADMIN' || role === 'MODERATOR';
-const eventWhenLabel = (day: number, timeIdx: number) => {
-  const options = eventDayOptions();
-  const option = options[day] ?? options[0];
-  const time = D.slotDefs[timeIdx] ?? D.slotDefs[0];
-  return `${option.label.toUpperCase()} · ${time}`;
-};
 const communitySlug = (name: string) =>
   name
     .trim()
@@ -121,6 +108,8 @@ export const errorMessage = (error: unknown): string => {
     if (e.code === '23505') return 'That already exists.';
     if (e.code === '23503') return 'That item is no longer available.';
     if (e.code === '42501') return 'You do not have permission to do that.';
+    // A release can reach a database a few minutes before its migration does.
+    if (e.code === 'PGRST202' || e.code === '42883') return 'This needs the latest update. Try again in a few minutes.';
     const text = [e.message, e.error_description, e.details, e.hint].find(
       (part): part is string => typeof part === 'string' && part.trim().length > 0,
     );
@@ -130,9 +119,16 @@ export const errorMessage = (error: unknown): string => {
   return 'Something went wrong. Please try again.';
 };
 
-const errorState = (error: unknown) => {
+/** `writeBusy` is one slot shared by every write, so a write that finishes
+ *  clears it only while it still names that write. */
+const free = (key: string) => {
+  const { writeBusy } = store.getState();
+  return writeBusy === key ? null : writeBusy;
+};
+
+const errorState = (error: unknown, key: string) => {
   track('write_failed', { error_code: analyticsErrorCode(error) });
-  return { writeBusy: null, writeError: errorMessage(error) };
+  return { writeBusy: free(key), writeError: errorMessage(error) };
 };
 
 const roleFromDb = (role: string | null | undefined): CommunityRole =>
@@ -156,7 +152,7 @@ const communityFromRemote = (row: any): Community => ({
 
 const eventFromRemote = (row: any, fallbackCommunity?: string): EventItem => ({
   id: row.id,
-  communityId: row.community_slug ?? row.community_id ?? fallbackCommunity ?? '',
+  communityId: row.community_slug ?? row.community?.slug ?? fallbackCommunity ?? row.community_id ?? '',
   subId: row.subgroup_id ?? null,
   type: row.type === 'event' ? 'Event' : 'Meetup',
   title: row.title,
@@ -165,38 +161,28 @@ const eventFromRemote = (row: any, fallbackCommunity?: string): EventItem => ({
   attendees: row.attendees_count ?? 0,
   // Unknown stays blank: stamping the reader's own name on someone else's event
   // is how the prototype invented hosts.
-  host: row.host_name ?? '',
+  host: row.host_name ?? row.host?.name ?? '',
 });
 
 const suggestionFromRemote = (row: any, fallbackCommunity?: string): EventSuggestion => ({
   id: row.id,
-  communityId: row.community_slug ?? row.community_id ?? fallbackCommunity ?? '',
+  // Communities are keyed by slug here; the uuid only when there is no slug.
+  communityId: row.community_slug ?? row.community?.slug ?? fallbackCommunity ?? row.community_id ?? '',
   type: row.type === 'event' ? 'Event' : 'Meetup',
   title: row.title,
   whenLabel: row.when_label ?? 'Upcoming',
   loc: row.location ?? 'TBD',
-  requestedBy: row.requested_by ?? '',
+  requestedBy: row.requested_by ?? row.requester?.name ?? '',
   status: row.status === 'approved' ? 'APPROVED' : 'PENDING',
 });
 
 // `date` is a local calendar day as yyyy-mm-dd, `slot` a label out of
 // coach_availability ("8:00 AM"). Both are what the picker actually offered,
 // so the instant sent to the server is the one the user saw.
-/** A local yyyy-mm-dd plus a slot label becomes the instant the person picked.
- *
- *  Exported because three screens book a session and each had, or was about to
- *  have, its own copy of this conversion. Three copies of a date calculation is
- *  three chances to disagree about what "6:30 PM on the 4th" means. */
-export const scheduledFor = (date: string, slot: string) => {
-  const match = slot.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
-  let hour = match ? Number(match[1]) : 12;
-  const minute = match ? Number(match[2]) : 0;
-  const meridiem = match?.[3]?.toUpperCase();
-  if (meridiem === 'PM' && hour < 12) hour += 12;
-  if (meridiem === 'AM' && hour === 12) hour = 0;
-  const [year, month, day] = date.split('-').map(Number);
-  return new Date(year, month - 1, day, hour, minute, 0, 0).toISOString();
-};
+/** A yyyy-mm-dd plus a slot label becomes the instant the person picked, in
+ *  Beirut time whatever the phone is set to. One conversion for every screen
+ *  that books a session. */
+export const scheduledFor = beirutInstant;
 
 /** "12 October" for a yyyy-mm-dd day, for booking labels and confirmations. */
 export const bookingDayLabel = (date: string) => {
@@ -223,9 +209,15 @@ export interface SpotterState {
   signupIntent: 'coach' | 'trainee' | null;
   signupSports: string[];
   isDark: boolean;
+  /** The top full screen. Its subject is in the `selected ids` below. Open and
+   *  close through openOverlay / replaceOverlay / closeOverlay. */
   overlay: string | null;
+  frameKey: number;
+  /** The screens under the top one, each with its own subject. */
+  stack: Frame[];
+  leaving: Leaving | null;
   // handoff v2 adds a second presentation layer: bottom sheets, distinct from
-  // full-screen overlays. Ids: story | hours | pkg | myComm | admin | rsvp
+  // full-screen overlays. The one left is the court reservation: 'rsvp'
   sheet: string | null;
   writeBusy: string | null;
   writeError: string | null;
@@ -274,7 +266,7 @@ export interface SpotterState {
   // Registrations awaiting admin review. Shop rows persist through
   // submitShopRegistration; community/venue have no server table yet, so they
   // are held here and surfaced in the admin queue.
-  pendingRegistrations: { id: string; kind: string; name: string; meta: string; decision?: string }[];
+  pendingRegistrations: { id: string; kind: string; name: string; meta: string }[];
 
   // discover / shop
   mode: string;
@@ -284,6 +276,14 @@ export interface SpotterState {
   shopView: string;
   sportMenu: boolean;
   remotePeople: Person[];
+  /** Ids opened from a Discover partner card. Most coaches also have a partner
+   *  profile, and anywhere else a coach opens as the coach. */
+  asPartner: string[];
+  /** People opened by id who are not in the lists above, so every screen about
+   *  them can find them. Never listed: only personById reads this. */
+  visited: Person[];
+  /** How reading somebody the lists do not hold is going, by id. */
+  lookups: Record<string, 'busy' | 'missing' | 'failed'>;
   remoteShops: Shop[];
   /** Whether a fetch has completed for each remote collection. Empty results no
    *  longer fall back to sample rows, so screens need this to tell "not fetched
@@ -303,7 +303,6 @@ export interface SpotterState {
   chatId: string;
   communityId: string;
   eventId: string;
-  returnTo: string | null;
 
   // cart
   cart: Record<string, number>;
@@ -366,10 +365,10 @@ export interface SpotterState {
   newType: string;
   newSport: string;
   newSub: string | null;
-  newDay: number;
-  newTime: number;
   newTitle: string;
   newLoc: string;
+  /** Day, time, place and privacy of the event being created or suggested. */
+  eventDraft: EventDraft;
   evtCreated: boolean;
   eventSuggested: boolean;
   commName: string;
@@ -397,17 +396,14 @@ export interface SpotterState {
   cPromoPct: number;
   cPromoCode: string | null;
 
-  // admin
-  hobbyDecisions: Record<string, string>;
-  caseId: string;
-  safetyCaseId: string;
-  promoPct: number;
-  promoAud: string;
-  promoCode: string | null;
-  loyaltyPts: Record<string, number>;
 
   // ---- generic setter ----
   set<K extends keyof SpotterState>(key: K, value: SpotterState[K]): void;
+  /** It is not known yet whether somebody is signed in. Not the same as signed
+   *  out: the landing page must not flash at somebody who is. */
+  restoring: boolean;
+  /** Forget the signed-out account. Only the theme stays: it is the device's. */
+  resetAccount(): void;
 
   // ---- actions ----
   toggleCommunity(id: string): Promise<void>;
@@ -416,6 +412,9 @@ export interface SpotterState {
   people(mode?: string): Person[];
   setRemotePeople(people: Person[]): void;
   personById(id: string): Person | undefined;
+  rememberPerson(person: Person): void;
+  /** Read one person the lists do not hold. The outcome is in `lookups`. */
+  lookUpPerson(id: string): Promise<void>;
   shops(): Shop[];
   setRemoteShops(shops: Shop[]): void;
   shopById(id: string): Shop | undefined;
@@ -451,19 +450,23 @@ export interface SpotterState {
   cartCount(): number;
   cartTotal(): number;
 
-  openPerson(id: string): void;
+  openPerson(id: string, asPartner?: boolean): void;
   openBooking(): void;
   /** Book the rest of a package straight from My bookings. */
   openPackBooking(coachId: string): void;
-  backToPerson(): void;
   confirmBooking(): Promise<void>;
   goToBookings(): void;
   openBookings(): void;
   openShop(id: string): void;
   openChat(id: string): void;
   openCommunity(id: string): void;
-  openEvent(id: string, from: string | null): void;
+  openEvent(id: string): void;
   openNotifs(): void;
+  /** Open a full screen over the current one. */
+  openOverlay(id: string, subjects?: Partial<Subjects>): void;
+  /** Open a full screen in place of the current one: what follows a success. */
+  replaceOverlay(id: string, subjects?: Partial<Subjects>): void;
+  /** Go back one screen. */
   closeOverlay(): void;
   openSheet(id: string): void;
   closeSheet(): void;
@@ -486,16 +489,11 @@ export interface SpotterState {
   confirmRsvp(): Promise<boolean>;
   openRegistration(kind: 'community' | 'venue' | 'shop'): void;
   recordRegistration(kind: string, name: string, meta: string): void;
-  decideRegistration(id: string, decision: string): void;
 
   // coach
   addCert(name: string): void;
   removeCert(id: string): void;
-  openCase(id: string): void;
-  openSafetyCase(id: string): void;
-  backToReports(): void;
-  genPromo(): void;
-  loyaltyAdjust(key: string, delta: number): void;
+
   daySlots(): string[];
   addTimeLabel(): string;
   canAddSlot(): boolean;
@@ -508,7 +506,7 @@ export interface SpotterState {
   genCoachPromo(): void;
 }
 
-export const useStore = create<SpotterState>((set, get) => ({
+const store = create<SpotterState>((set, get) => ({
   tab: 'discover',
   modules: [],
   role: 'USER',
@@ -518,7 +516,11 @@ export const useStore = create<SpotterState>((set, get) => ({
   signupIntent: null,
   signupSports: [],
   isDark: true,
+  restoring: true,
   overlay: null,
+  frameKey: 0,
+  stack: [],
+  leaving: null,
   sheet: null,
   writeBusy: null,
   writeError: null,
@@ -563,6 +565,9 @@ export const useStore = create<SpotterState>((set, get) => ({
   shopView: 'list',
   sportMenu: false,
   remotePeople: [],
+  asPartner: [],
+  visited: [],
+  lookups: {},
   remoteShops: [],
 
   openId: '',
@@ -570,7 +575,6 @@ export const useStore = create<SpotterState>((set, get) => ({
   chatId: '',
   communityId: '',
   eventId: '',
-  returnTo: null,
 
   cart: {},
 
@@ -622,10 +626,9 @@ export const useStore = create<SpotterState>((set, get) => ({
   newType: 'Meetup',
   newSport: '',
   newSub: null,
-  newDay: 0,
-  newTime: 1,
   newTitle: '',
   newLoc: '',
+  eventDraft: EMPTY_EVENT_DRAFT,
   evtCreated: false,
   eventSuggested: false,
   commName: '',
@@ -649,15 +652,17 @@ export const useStore = create<SpotterState>((set, get) => ({
   cPromoPct: 15,
   cPromoCode: null,
 
-  hobbyDecisions: {},
-  caseId: '',
-  safetyCaseId: '',
-  promoPct: 15,
-  promoAud: 'All users',
-  promoCode: null,
-  loyaltyPts: {},
+  // `overlay` goes through the stack like openOverlay does; null closes every
+  // screen at once.
+  set: (key, value) => set((s) => (key === 'overlay'
+    ? (value ? pushFrame(s, value as string) : clearFrames(s))
+    : { [key]: value } as Partial<SpotterState>)),
 
-  set: (key, value) => set({ [key]: value } as Partial<SpotterState>),
+  // Everything that belongs to the person signing out goes back to how the app
+  // starts. Built from the initial state rather than a list kept by hand: the
+  // list missed every field added after it, and the next person on the phone
+  // saw the last one's search, cart and half-written event.
+  resetAccount: () => set((s) => ({ ...store.getInitialState(), isDark: s.isDark, restoring: false })),
 
   toggleCommunity: async (id) => {
     const s = get();
@@ -674,7 +679,7 @@ export const useStore = create<SpotterState>((set, get) => ({
             joinedCommunities: state.joinedCommunities.filter((x) => x !== id),
             communityRoles,
             pendingCommunities: state.pendingCommunities.filter((x) => x !== id),
-            writeBusy: null,
+            writeBusy: free(`community:${id}`),
           };
         });
         return;
@@ -690,18 +695,18 @@ export const useStore = create<SpotterState>((set, get) => ({
             pendingCommunities: state.pendingCommunities.includes(id)
               ? state.pendingCommunities
               : [...state.pendingCommunities, id],
-            writeBusy: null,
+            writeBusy: free(`community:${id}`),
           };
         }
         return {
           joinedCommunities: [...state.joinedCommunities, id],
           communityRoles: { ...state.communityRoles, [id]: roleFromDb(outcome.role) },
           pendingCommunities: state.pendingCommunities.filter((x) => x !== id),
-          writeBusy: null,
+          writeBusy: free(`community:${id}`),
         };
       });
     } catch (error) {
-      set(errorState(error));
+      set(errorState(error, `community:${id}`));
     }
   },
   toggleSub: (id) =>
@@ -718,10 +723,10 @@ export const useStore = create<SpotterState>((set, get) => ({
         goingEvents: going ? state.goingEvents.filter((x) => x !== id) : [...state.goingEvents, id],
         customEvents: state.customEvents.map((event) => (event.id === id ? { ...event, attendees } : event)),
         remoteEvents: state.remoteEvents.map((event) => (event.id === id ? { ...event, attendees } : event)),
-        writeBusy: null,
+        writeBusy: free(`event:${id}`),
       }));
     } catch (error) {
-      set(errorState(error));
+      set(errorState(error, `event:${id}`));
     }
   },
 
@@ -735,7 +740,26 @@ export const useStore = create<SpotterState>((set, get) => ({
       (person) => person.isCoach === (mode === 'coaches') && !get().blockedIds.includes(person.id),
     ),
   setRemotePeople: (people) => set((state) => ({ remotePeople: people, loaded: { ...state.loaded, people: true } })),
-  personById: (id) => get().people().find((person) => person.id === id) ?? get().remotePeople.find((person) => person.id === id),
+  personById: (id) => {
+    const rows = get().remotePeople.filter((person) => person.id === id);
+    const partner = get().asPartner.includes(id);
+    return rows.find((person) => person.isCoach !== partner) ?? rows[0]
+      ?? get().visited.find((person) => person.id === id);
+  },
+  rememberPerson: (person) =>
+    set((s) => ({ visited: [...s.visited.filter((known) => known.id !== person.id), person] })),
+  lookUpPerson: async (id) => {
+    const uid = get().authUid;
+    set((s) => ({ lookups: { ...s.lookups, [id]: 'busy' } }));
+    let state: 'missing' | 'failed' = 'missing';
+    try {
+      const person = await fetchPerson(id);
+      if (person && get().authUid === uid) get().rememberPerson(person);
+    } catch {
+      state = 'failed';
+    }
+    set((s) => ({ lookups: { ...s.lookups, [id]: state } }));
+  },
   shops: () => get().remoteShops,
   setRemoteShops: (shops) => set((state) => ({ remoteShops: shops, loaded: { ...state.loaded, shops: true } })),
   shopById: (id) => get().remoteShops.find((shop) => shop.id === id),
@@ -755,9 +779,9 @@ export const useStore = create<SpotterState>((set, get) => ({
         bestTime: s.shopRegTime.trim(),
       });
       const meta = [s.shopRegPhone && `Phone ${s.shopRegPhone}`, s.shopRegEmail && `Email ${s.shopRegEmail}`, s.shopRegMeans && `prefers ${s.shopRegMeans}`].filter(Boolean).join(' - ');
-      set({ shopRegDoneName: shopName, shopRegDoneMeta: meta, shopRegDone: true, writeBusy: null });
+      set({ shopRegDoneName: shopName, shopRegDoneMeta: meta, shopRegDone: true, writeBusy: free('shop-registration') });
     } catch (error) {
-      set(errorState(error));
+      set(errorState(error, 'shop-registration'));
     }
   },
   checkoutCart: async () => {
@@ -774,9 +798,9 @@ export const useStore = create<SpotterState>((set, get) => ({
     set({ writeBusy: 'checkout', writeError: null });
     try {
       await checkoutShopOrderRemote(shop.id, items);
-      set({ cart: {}, shopOrderDone: true, writeBusy: null });
+      set({ cart: {}, shopOrderDone: true, writeBusy: free('checkout') });
     } catch (error) {
-      set(errorState(error));
+      set(errorState(error, 'checkout'));
     }
   },
   communities: () => [...get().customCommunities, ...get().remoteCommunities],
@@ -796,6 +820,8 @@ export const useStore = create<SpotterState>((set, get) => ({
       communityRoles,
       // Its events go with it; the server has already cascaded them away.
       remoteEvents: state.remoteEvents.filter((e) => e.communityId !== id),
+      // So do the screens about it, down to the first one that still exists.
+      ...dropSubject(state, 'communityId', id),
     };
   }),
   // Same reason as forgetCommunity: the server has removed it, and leaving it
@@ -804,6 +830,7 @@ export const useStore = create<SpotterState>((set, get) => ({
     remoteEvents: state.remoteEvents.filter((e) => e.id !== id),
     customEvents: state.customEvents.filter((e) => e.id !== id),
     goingEvents: state.goingEvents.filter((x) => x !== id),
+    ...dropSubject(state, 'eventId', id),
   })),
   setRemoteCommunityMemberships: (memberships) => set({
     joinedCommunities: memberships.map((row) => row.communityId),
@@ -829,95 +856,101 @@ export const useStore = create<SpotterState>((set, get) => ({
   openEditCommunity: () => {
     const s = get();
     if (!s.canModerateCommunity(s.communityId)) return;
-    set({ overlay: 'editCommunity' });
+    s.openOverlay('editCommunity');
   },
 
-  openStartCommunity: () => set({
-    overlay: 'startCommunity', commCreated: false,
+  openStartCommunity: () => set((s) => ({
+    ...pushFrame(s, 'startCommunity'), commCreated: false,
     commName: '', commDraft: EMPTY_COMMUNITY_DRAFT, writeError: null,
-  }),
-  openRequest: () => set({
-    overlay: 'request', reqSent: false, reqName: '', reqType: 'Hobby',
+  })),
+  openRequest: () => set((s) => ({
+    ...pushFrame(s, 'request'), reqSent: false, reqName: '', reqType: 'Hobby',
     reqPlaced: null, writeError: null,
-  }),
+  })),
   openCreateEvent: () => {
     const s = get();
     if (!s.canModerateCommunity(s.communityId)) {
       set({
-        overlay: 'suggestEvent',
+        ...pushFrame(s, 'suggestEvent'),
         eventSuggested: false,
         newTitle: '',
         newLoc: '',
+        eventDraft: EMPTY_EVENT_DRAFT,
         newType: 'Meetup',
         newSport: s.communityId,
         newSub: null,
-        newDay: 0,
-        newTime: 1,
         writeError: null,
       });
       return;
     }
     set({
-      overlay: 'createEvent',
+      ...pushFrame(s, 'createEvent'),
       evtCreated: false,
       newTitle: '',
       newLoc: '',
+      eventDraft: EMPTY_EVENT_DRAFT,
       newType: 'Meetup',
       newSport: s.communityId,
       newSub: null,
-      newDay: 0,
-      newTime: 1,
       writeError: null,
     });
   },
   openSuggestEvent: () => {
     const s = get();
     set({
-      overlay: 'suggestEvent',
+      ...pushFrame(s, 'suggestEvent'),
       eventSuggested: false,
       newTitle: '',
+      newLoc: '',
+      eventDraft: EMPTY_EVENT_DRAFT,
       newType: 'Meetup',
       newSport: s.communityId,
       newSub: null,
-      newDay: 0,
-      newTime: 1,
       writeError: null,
     });
   },
 
   submitEvent: async () => {
     const s = get();
-    if (!s.canModerateCommunity(s.newSport) || s.newTitle.trim() === '' || s.newLoc.trim() === '' || isExplicit(s.newTitle)) return;
+    // A second tap while the first is on its way would create the event twice.
+    if (s.writeBusy === 'event-create') return;
+    if (!s.canModerateCommunity(s.newSport) || draftProblem(s.newTitle, s.newLoc, s.eventDraft) || isExplicit(s.newTitle) || isExplicit(s.newLoc)) return;
     set({ writeBusy: 'event-create', writeError: null });
+    const here = stillHere();
     try {
-      const row = await createEventRemote(s.newSport, s.newType as EventKind, s.newTitle.trim(), eventWhenLabel(s.newDay, s.newTime), s.newLoc.trim());
+      const row = await createEventRemote(s.newSport, s.newTitle, s.newType, s.newLoc, s.eventDraft);
       track('event_created', { kind: s.newType });
       const ev = eventFromRemote(row, s.newSport);
-      set({ customEvents: [ev, ...s.customEvents], goingEvents: [...s.goingEvents, ev.id], evtCreated: true, overlay: 'community', writeBusy: null });
+      // The form turns into its own "Event created" page, so a late answer
+      // moves nobody who has already left it.
+      set((state) => ({ customEvents: [ev, ...state.customEvents], goingEvents: [...state.goingEvents, ev.id], evtCreated: here(), writeBusy: free('event-create') }));
     } catch (error) {
-      set(errorState(error));
+      set(errorState(error, 'event-create'));
     }
   },
   submitEventSuggestion: async () => {
     const s = get();
-    if (s.newTitle.trim() === '' || s.newLoc.trim() === '' || isExplicit(s.newTitle)) return;
+    if (s.writeBusy === 'event-suggestion') return;
+    if (draftProblem(s.newTitle, s.newLoc, s.eventDraft) || isExplicit(s.newTitle) || isExplicit(s.newLoc)) return;
     set({ writeBusy: 'event-suggestion', writeError: null });
+    const here = stillHere();
     try {
-      const row = await suggestEventRemote(s.newSport, s.newType as EventKind, s.newTitle.trim(), eventWhenLabel(s.newDay, s.newTime), s.newLoc.trim());
+      const row = await suggestEventRemote(s.newSport, s.newTitle, s.newType, s.newLoc, s.eventDraft);
       track('event_suggested', { kind: s.newType });
       const suggestion = suggestionFromRemote(row, s.newSport);
       set({
         eventSuggestions: [suggestion, ...s.eventSuggestions.filter((item) => item.id !== suggestion.id && item.id !== 'sg1')],
-        eventSuggested: true,
-        writeBusy: null,
+        eventSuggested: here(),
+        writeBusy: free('event-suggestion'),
       });
     } catch (error) {
-      set(errorState(error));
+      set(errorState(error, 'event-suggestion'));
     }
   },
   approveEventSuggestion: async (id) => {
     const s = get();
     const suggestion = s.eventSuggestions.find((item) => item.id === id);
+    if (s.writeBusy === `suggestion:${id}`) return;
     if (!suggestion || suggestion.status !== 'PENDING' || !s.canModerateCommunity(suggestion.communityId)) return;
     set({ writeBusy: `suggestion:${id}`, writeError: null });
     try {
@@ -932,16 +965,16 @@ export const useStore = create<SpotterState>((set, get) => ({
         whenLabel: suggestion.whenLabel,
         loc: suggestion.loc,
         attendees: 1,
-        // Real account name; never a placeholder person.
-        host: s.authName ?? 'Member',
+        // The server makes the proposer the host while they are still a member.
+        host: suggestion.requestedBy || s.authName || 'Member',
       };
       set({
         customEvents: [ev, ...s.customEvents],
         eventSuggestions: s.eventSuggestions.map((item) => (item.id === id ? { ...item, status: 'APPROVED' } : item)),
-        writeBusy: null,
+        writeBusy: free(`suggestion:${id}`),
       });
     } catch (error) {
-      set(errorState(error));
+      set(errorState(error, `suggestion:${id}`));
     }
   },
   submitCommunity: async () => {
@@ -952,6 +985,7 @@ export const useStore = create<SpotterState>((set, get) => ({
     // not to exist at creation, so this is the first time there is one to check.
     if (name === '' || isExplicit(name) || isExplicit(draft.about)) return;
     set({ writeBusy: 'community-create', writeError: null });
+    const here = stillHere();
     try {
       const row = await createCommunityRemote({ ...draft, name });
       track('community_created');
@@ -961,32 +995,32 @@ export const useStore = create<SpotterState>((set, get) => ({
         joinedCommunities: [...s.joinedCommunities, community.id],
         communityRoles: { ...s.communityRoles, [community.id]: 'ADMIN' },
         communityMemberRoles: { ...s.communityMemberRoles, [community.id]: {} },
-        communityId: community.id,
-        commCreated: true,
-        writeBusy: null,
+        ...(here() ? { communityId: community.id, commCreated: true } : {}),
+        writeBusy: free('community-create'),
       });
     } catch (error) {
-      set(errorState(error));
+      set(errorState(error, 'community-create'));
     }
   },
   submitRequest: async () => {
     const s = get();
     if (s.reqName.trim() === '' || isExplicit(s.reqName)) return;
     set({ writeBusy: 'sport-request', writeError: null });
+    const here = stillHere();
     try {
       // Through the same path the search uses: the engine places it, and the
       // member is never asked where it belongs.
       const filed = await requestSportRemote(s.reqName.trim());
       track('sport_requested', { kind: filed.kind });
       set({
-        reqSent: true,
+        reqSent: here(),
         reqPlaced: filed.placedByEngine && filed.category
           ? `${filed.kind === 'hobby' ? 'Hobbies' : 'Sports'} › ${filed.category}`
           : null,
-        writeBusy: null,
+        writeBusy: free('sport-request'),
       });
     } catch (error) {
-      set(errorState(error));
+      set(errorState(error, 'sport-request'));
     }
   },
   allEvents: () => [...get().customEvents, ...get().remoteEvents],
@@ -1001,8 +1035,11 @@ export const useStore = create<SpotterState>((set, get) => ({
   cartCount: () => Object.keys(get().cart).length,
   cartTotal: () => Object.values(get().cart).reduce((a, b) => a + b, 0),
 
-  openPerson: (id) => {
-    set({ openId: id, overlay: 'person', bookPkg: 0 });
+  openPerson: (id, asPartner = false) => {
+    set((s) => ({
+      ...pushFrame(s, 'person', { openId: id }), bookPkg: 0,
+      asPartner: [...s.asPartner.filter((known) => known !== id), ...(asPartner ? [id] : [])],
+    }));
     const person = get().personById(id);
     if (person) track('profile_opened', { role: person.isCoach ? 'coach' : 'partner' });
   },
@@ -1045,9 +1082,9 @@ export const useStore = create<SpotterState>((set, get) => ({
       else await followPerson(userId);
       track(following ? 'unfollowed' : 'followed');
       await get().refreshCircle();
-      set({ writeBusy: null });
+      set({ writeBusy: free(`follow:${userId}`) });
     } catch (error) {
-      set(errorState(error));
+      set(errorState(error, `follow:${userId}`));
     }
   },
   toggleBlock: async (userId) => {
@@ -1061,9 +1098,9 @@ export const useStore = create<SpotterState>((set, get) => ({
       // so the local copy has to be re-read or the button keeps saying
       // "Following" for someone who is no longer followed.
       await Promise.all([get().refreshBlocked(), get().refreshCircle()]);
-      set({ writeBusy: null });
+      set({ writeBusy: free('block') });
     } catch (error) {
-      set(errorState(error));
+      set(errorState(error, 'block'));
     }
   },
   // Tapping a pack in My bookings goes straight to booking the rest of it.
@@ -1072,17 +1109,17 @@ export const useStore = create<SpotterState>((set, get) => ({
   // what this account owns and lands on an active pack by itself, so choosing
   // the index in two places would be two answers that can disagree.
   openPackBooking: (coachId) => {
-    set({
-      openId: coachId, overlay: 'booking', booked: false,
+    set((s) => ({
+      ...pushFrame(s, 'booking', { openId: coachId }), booked: false,
       bookPkg: 0, bookDate: null, bookSlot: null, writeError: null,
-    });
+    }));
     track('package_booking_opened');
   },
   openBooking: () => {
-    set({ overlay: 'booking', booked: false, bookPkg: 0, bookDate: null, bookSlot: null, writeError: null });
+    set((s) => ({ ...pushFrame(s, 'booking'), booked: false, bookPkg: 0, bookDate: null, bookSlot: null, writeError: null }));
     if (get().personById(get().openId)) track('booking_opened');
   },
-  backToPerson: () => set({ overlay: 'person', booked: false }),
+
   confirmBooking: async () => {
     const s = get();
     const person = s.personById(s.openId);
@@ -1098,6 +1135,7 @@ export const useStore = create<SpotterState>((set, get) => ({
     }
     const pkg = coachPackageOptions(person)[s.bookPkg] ?? coachPackageOptions(person)[0];
     set({ writeBusy: 'booking', writeError: null });
+    const here = stillHere();
     try {
       const bookedId = await createBookingRemote(
         { id: person.id, name: person.name },
@@ -1106,23 +1144,32 @@ export const useStore = create<SpotterState>((set, get) => ({
         pkg.packageId,
         bookSlot,
       );
-      set({ booked: true, bookedId: bookedId ?? null, writeBusy: null });
+      set({ ...(here() ? { booked: true, bookedId: bookedId ?? null } : {}), writeBusy: free('booking') });
     } catch (error) {
       track('booking_failed', { error_code: analyticsErrorCode(error) });
-      set(errorState(error));
+      set(errorState(error, 'booking'));
     }
   },
-  goToBookings: () => set({ overlay: 'bookings', booked: false }),
-  openBookings: () => set({ overlay: 'bookings' }),
-  openShop: (id) => set({ shopId: id, overlay: 'shop', shopOrderDone: false, writeError: null }),
+  // From the confirmation, whose place it takes. `booked` is left alone: the
+  // next booking clears it, and clearing it here would flash the empty form.
+  goToBookings: () => set((s) => replaceFrame(s, 'bookings')),
+  openBookings: () => set((s) => pushFrame(s, 'bookings')),
+  openShop: (id) => set((s) => ({ ...pushFrame(s, 'shop', { shopId: id }), shopOrderDone: false, writeError: null })),
   openChat: (id) => {
-    set({ chatId: id, overlay: 'conversation' });
+    set((s) => pushFrame(s, 'conversation', { chatId: id }));
     track('conversation_opened');
   },
-  openCommunity: (id) => set({ communityId: id, sportMenu: false, overlay: 'community' }),
-  openEvent: (id, from) => set({ eventId: id, returnTo: from, overlay: 'event' }),
-  openNotifs: () => set({ overlay: 'notifications', notifSeen: true }),
-  closeOverlay: () => set({ overlay: null }),
+  openCommunity: (id) => set((s) => ({ ...pushFrame(s, 'communityProfile', { communityId: id }), sportMenu: false })),
+  // The event's own community comes with it: who may edit an event is decided
+  // by that community, not by whichever one was open last.
+  openEvent: (id) => set((s) => {
+    const communityId = s.allEvents().find((event) => event.id === id)?.communityId;
+    return pushFrame(s, 'event', communityId ? { eventId: id, communityId } : { eventId: id });
+  }),
+  openNotifs: () => set((s) => ({ ...pushFrame(s, 'notifications'), notifSeen: true })),
+  openOverlay: (id, subjects) => set((s) => pushFrame(s, id, subjects)),
+  replaceOverlay: (id, subjects) => set((s) => replaceFrame(s, id, subjects)),
+  closeOverlay: () => set((s) => popFrame(s)),
 
   // ---- handoff v2: bottom-sheet layer ----
   openSheet: (id) => set({ sheet: id }),
@@ -1224,14 +1271,14 @@ export const useStore = create<SpotterState>((set, get) => ({
     } catch (error) {
       // The sheet stays open on failure so the user can change the time or the
       // court rather than losing what they picked.
-      set(errorState(error));
+      set(errorState(error, 'rsvp'));
       return false;
     }
 
     // The sheet is left open on purpose: it swaps to a receipt naming what was
     // booked. Closing here is what made a successful reservation indis-
     // tinguishable from a dismissed one.
-    set({ writeBusy: null, rsvpBookedId: bookedId ?? null });
+    set({ writeBusy: free('rsvp'), rsvpBookedId: bookedId ?? null });
     await get().refreshCourtReservations();
     // "Add a coach" routes into the coach calendar; go through openBooking so a
     // previous confirmation screen is cleared first.
@@ -1250,16 +1297,11 @@ export const useStore = create<SpotterState>((set, get) => ({
         { id: `reg-${state.pendingRegistrations.length}-${Date.now()}`, kind, name, meta },
       ],
     })),
-  decideRegistration: (id, decision) =>
-    set((state) => ({
-      pendingRegistrations: state.pendingRegistrations.map((r) =>
-        r.id === id ? { ...r, decision } : r
-      ),
-    })),
+
 
   openRegistration: (kind) =>
-    set({
-      overlay: 'registration',
+    set((s) => ({
+      ...pushFrame(s, 'registration'),
       regKind: kind,
       regChannel: null,
       regTime: '',
@@ -1268,16 +1310,10 @@ export const useStore = create<SpotterState>((set, get) => ({
       shopRegPhone: '',
       shopRegEmail: '',
       shopRegDone: false,
-    }),
+    })),
   addCert: (name) =>
     set((s) => ({ myCerts: [...s.myCerts, { id: `ct${Date.now()}`, name, issuer: 'Awaiting verification', year: '2026', verified: false }] })),
   removeCert: (id) => set((s) => ({ myCerts: s.myCerts.filter((x) => x.id !== id) })),
-  openCase: (id) => set({ caseId: id, overlay: 'adminCase' }),
-  openSafetyCase: (id) => set({ safetyCaseId: id, overlay: 'safetyCase' }),
-  backToReports: () => set({ overlay: 'adminReports' }),
-  genPromo: () => set((s) => ({ promoCode: `SPOT${s.promoPct}-${randCode()}` })),
-  loyaltyAdjust: (key, delta) =>
-    set((s) => ({ loyaltyPts: { ...s.loyaltyPts, [key]: Math.max(100, (s.loyaltyPts[key] ?? 100) + delta) } })),
 
   daySlots: () => byTime(get().schedule[get().schedDay] ?? []),
   addTimeLabel: () => SCHED_TIMES[get().addTimeIdx] ?? SCHED_TIMES[0],
@@ -1300,3 +1336,52 @@ export const useStore = create<SpotterState>((set, get) => ({
     set((s) => ({ myPackages: [...s.myPackages, { id: `pk${Date.now()}`, sessions: s.newPkgSessions, price: s.newPkgPrice }] })),
   genCoachPromo: () => set((s) => ({ cPromoCode: `ALEX-${randCode()}-${s.cPromoPct}` })),
 }));
+
+// ---- which screen is reading ----
+//
+// Every overlay reads its subject from the store (`s.openId`, `s.chatId`), and
+// the store holds the subject of the TOP screen. The screens under it stay
+// mounted, to keep their scroll and anything half typed, and the one leaving is
+// still on screen while it fades -- so those read the store through their own
+// frame instead and keep showing whoever they are about.
+
+export const FrameContext = createContext<{ key: number; covered: Frame | null }>({ key: 0, covered: null });
+
+function useFramedStore(): SpotterState;
+function useFramedStore<T>(selector: (state: SpotterState) => T): T;
+function useFramedStore<T>(selector?: (state: SpotterState) => T) {
+  const { covered } = useContext(FrameContext);
+  const framed = useMemo(() => {
+    if (!covered) return (state: SpotterState) => state;
+    const { key: _key, ...own } = covered;
+    let from: SpotterState | undefined;
+    let view: SpotterState | undefined;
+    // One object per state: the subscription compares snapshots by identity.
+    return (state: SpotterState) => {
+      if (!view || from !== state) { from = state; view = { ...state, ...own }; }
+      return view;
+    };
+  }, [covered]);
+  return store((state) => (selector ? selector(framed(state)) : framed(state)));
+}
+export const useStore = Object.assign(useFramedStore, store);
+
+/** Runs when the person comes back to this screen from one opened over it, so
+ *  what changed up there shows here. Not on the first open. */
+export function useOnReturn(reload: () => void) {
+  const { covered } = useContext(FrameContext);
+  const latest = useRef(reload);
+  latest.current = reload;
+  const away = useRef(false);
+  useEffect(() => {
+    if (away.current && !covered) latest.current();
+    away.current = covered !== null;
+  }, [covered]);
+}
+
+/** Call before waiting on the server; the answer says whether the same screen
+ *  is still on top. A late result must not move somebody who has left. */
+export function stillHere(): () => boolean {
+  const { frameKey } = store.getState();
+  return () => store.getState().frameKey === frameKey;
+}

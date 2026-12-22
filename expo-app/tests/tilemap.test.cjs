@@ -150,3 +150,26 @@ test('attribution falls back rather than rendering empty', () => {
   assert.match(load({}).MAP_ATTRIBUTION, /OpenStreetMap/);
   assert.match(load({ EXPO_PUBLIC_MAP_ATTRIBUTION: '' }).MAP_ATTRIBUTION, /OpenStreetMap/);
 });
+
+// A gesture's distance is measured from where the finger went down. Adding it
+// to wherever the map had already got to counted every earlier move again, so a
+// short drag flew across the world.
+test('a drag moves the map by exactly as far as the finger went', () => {
+  const { dragged } = load();
+  const beirut = { latitude: 33.8938, longitude: 35.5018 };
+  const zoom = 13;
+  let focus = beirut;
+  for (let step = 1; step <= 30; step += 1) focus = dragged(beirut, step * 4, step * -2, zoom);
+  const from = project(beirut, zoom);
+  const to = project(focus, zoom);
+  assert.ok(Math.abs((from.x - to.x) - 120) < 1e-3, `moved ${from.x - to.x} across`);
+  assert.ok(Math.abs((from.y - to.y) + 60) < 1e-3, `moved ${from.y - to.y} down`);
+});
+
+test('a drag past the date line comes round the other side, and the poles stop it', () => {
+  const { dragged } = load();
+  const { longitude } = dragged({ latitude: 0, longitude: 179.9 }, -100, 0, 5);
+  assert.ok(longitude > -180 && longitude < -170, `longitude ${longitude}`);
+  const { latitude } = dragged({ latitude: 80, longitude: 0 }, 0, 1e6, 5);
+  assert.ok(latitude < 85.06 && latitude > 85.05, `latitude ${latitude}`);
+});

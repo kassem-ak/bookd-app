@@ -1,7 +1,6 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Pressable, ScrollView, Text, TextInput, View } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { MissingSubject, OverlayHeader } from '../components/Overlay';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Pressable, Text, TextInput, View } from 'react-native';
+import { MissingSubject, OverlayHeader, OverlayScaffold } from '../components/Overlay';
 import { ConfirmIconButton } from '../components/ItemMenu';
 import { Avatar, Icon, MicroBadge, Row } from '../components/ui';
 import {
@@ -9,6 +8,7 @@ import {
   deleteCommunityMessage, fetchCommunity, fetchCommunityMessages, postCommunityMessage, Role,
 } from '../lib/communities';
 import { currentAppUserId } from '../lib/bookings';
+import { messageTime } from '../lib/chat';
 import { fetchMembers } from '../lib/communities';
 import { analyticsErrorCode, track } from '../lib/analytics';
 import { pickAvatar, PickedAvatar } from '../lib/avatars';
@@ -25,7 +25,6 @@ import { alpha, radii, spacing, useTheme } from '../theme';
 
 export function CommunityChatOverlay() {
   const { c, t } = useTheme();
-  const insets = useSafeAreaInsets();
   const s = useStore();
   const communityId = s.communityId;
 
@@ -38,7 +37,9 @@ export function CommunityChatOverlay() {
   const [draft, setDraft] = useState('');
   // A picture waiting to go with the next post.
   const [image, setImage] = useState<PickedAvatar | null>(null);
-  const scroller = useRef<ScrollView | null>(null);
+  // Bumped on each of my own posts: the thread goes to the end for it even
+  // when I had scrolled up.
+  const [posted, setPosted] = useState(0);
 
   const load = useCallback(async () => {
     if (!communityId) return;
@@ -82,6 +83,7 @@ export function CommunityChatOverlay() {
       // because the network dropped is worse than leaving it in the box.
       setDraft('');
       setImage(null);
+      setPosted((n) => n + 1);
       await load();
     } catch (e) {
       track('write_failed', { error_code: analyticsErrorCode(e) });
@@ -91,6 +93,10 @@ export function CommunityChatOverlay() {
 
   if (!communityId) {
     return <MissingSubject title="Community" message="No community is open." onBack={s.closeOverlay} />;
+  }
+  // A failed read is not a deleted community: say so and offer another go.
+  if (!loading && !detail && error) {
+    return <MissingSubject title="Community" message={error} onBack={s.closeOverlay} onRetry={() => { setLoading(true); void load(); }} />;
   }
   if (!loading && !detail) {
     return <MissingSubject title="Community" message="This community is no longer listed." onBack={s.closeOverlay} />;
@@ -110,51 +116,18 @@ export function CommunityChatOverlay() {
   const blocked = isExplicit(draft);
 
   return (
-    <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: c.bg }}>
-      <View style={{ paddingTop: insets.top }}>
+    <OverlayScaffold
+      stickToEnd
+      endKey={posted}
+      header={(
         <OverlayHeader
           title={detail?.name ?? 'Community'}
           subtitle={mode === 'newsletter' ? 'Announcements' : 'Everyone can post'}
           onBack={s.closeOverlay}
         />
-      </View>
-
-      <ScrollView
-        ref={scroller}
-        onContentSizeChange={() => scroller.current?.scrollToEnd({ animated: false })}
-        contentContainerStyle={{ padding: spacing.screen, gap: 12, paddingBottom: 24 }}
-      >
-        {loading && (
-          <Text accessibilityLiveRegion="polite" style={[t.bodySm, { color: c.txt3 }]}>
-            Loading the thread…
-          </Text>
-        )}
-        {!loading && messages.length === 0 && (
-          <Text style={[t.bodySm, { color: c.txt3 }]}>
-            {mode === 'newsletter'
-              ? 'No announcements yet.'
-              : 'Nothing here yet. Say the first thing.'}
-          </Text>
-        )}
-
-        {messages.map((message) => (
-          <Message
-            key={message.id}
-            message={message}
-            // A moderator can clear up somebody else's; anyone can remove
-            // their own. The database enforces both regardless.
-            canRemove={message.mine || canModerate(role)}
-            onRemove={() => void (async () => {
-              setError(null);
-              try {
-                await deleteCommunityMessage(message.id, message.imagePath);
-                await load();
-              } catch (e) { setError(errorMessage(e)); }
-            })()}
-          />
-        ))}
-      </ScrollView>
-
+      )}
+      bottomBar={(
+        <View>
       {error && (
         <Text accessibilityRole="alert"
           style={[t.bodySm, { color: c.danger, paddingHorizontal: spacing.screen, paddingBottom: 8 }]}>
@@ -163,8 +136,7 @@ export function CommunityChatOverlay() {
       )}
 
       <View style={{
-        borderTopColor: c.line, borderTopWidth: 1, backgroundColor: c.bg,
-        padding: 12, paddingBottom: 12 + insets.bottom,
+        borderTopColor: c.line, borderTopWidth: 1, backgroundColor: c.bg, padding: 12,
       }}>
         {mayPost && image && <PendingImage uri={image.uri} onRemove={() => setImage(null)} />}
         {mayPost ? (
@@ -227,30 +199,72 @@ export function CommunityChatOverlay() {
           </Text>
         )}
       </View>
-    </View>
+        </View>
+      )}
+    >
+      <View style={{ padding: spacing.screen, gap: 12 }}>
+        {loading && (
+          <Text accessibilityLiveRegion="polite" style={[t.bodySm, { color: c.txt3 }]}>
+            Loading the thread…
+          </Text>
+        )}
+        {!loading && messages.length === 0 && (
+          <Text style={[t.bodySm, { color: c.txt3 }]}>
+            {mode === 'newsletter'
+              ? 'No announcements yet.'
+              : 'Nothing here yet. Say the first thing.'}
+          </Text>
+        )}
+
+        {messages.map((message) => (
+          <Message
+            key={message.id}
+            message={message}
+            // A moderator can clear up somebody else's; anyone can remove
+            // their own. The database enforces both regardless.
+            canRemove={message.mine || canModerate(role)}
+            onAuthor={message.authorId && !message.mine ? () => s.openPerson(message.authorId!) : undefined}
+            onRemove={() => void (async () => {
+              setError(null);
+              try {
+                await deleteCommunityMessage(message.id, message.imagePath);
+                await load();
+              } catch (e) { setError(errorMessage(e)); }
+            })()}
+          />
+        ))}
+      </View>
+    </OverlayScaffold>
   );
 }
 
-function Message({ message, canRemove, onRemove }: {
+function Message({ message, canRemove, onRemove, onAuthor }: {
   message: CommunityMessage;
   canRemove: boolean;
   onRemove: () => void;
+  /** Opens the author's profile; absent for my own and for deleted accounts. */
+  onAuthor?: () => void;
 }) {
   const { c, t } = useTheme();
   return (
     <Row gap={10} style={{ alignItems: 'flex-start' }}>
-      <Avatar initials={initials(message.authorName)} avatarUrl={message.authorAvatar}
-        size={34} fontSize={12} />
+      <Pressable onPress={onAuthor} disabled={!onAuthor} hitSlop={5}
+        accessibilityRole={onAuthor ? 'button' : undefined}
+        accessibilityLabel={onAuthor ? `Open ${message.authorName}'s profile` : undefined}>
+        <Avatar initials={initials(message.authorName)} avatarUrl={message.authorAvatar}
+          size={34} fontSize={12} />
+      </Pressable>
       <View style={{
         flex: 1, minWidth: 0, backgroundColor: message.mine ? alpha(c.volt, 0.1) : c.surface,
         borderRadius: radii.input, borderColor: c.line, borderWidth: 1, padding: 12,
       }}>
         <Row gap={8} style={{ alignItems: 'center' }}>
-          <Text numberOfLines={1} style={[t.labelSm, { color: c.txt, flex: 1 }]}>
+          <Text numberOfLines={1} onPress={onAuthor} suppressHighlighting
+            style={[t.labelSm, { color: c.txt, flex: 1 }]}>
             {message.authorName}
           </Text>
           {message.mine && <MicroBadge label="You" bg={c.surface2} fg={c.txt2} />}
-          <Text style={[t.caption, { color: c.txt3 }]}>{shortTime(message.createdAt)}</Text>
+          <Text style={[t.caption, { color: c.txt3 }]}>{messageTime(message.createdAt)}</Text>
           {canRemove && (
             <ConfirmIconButton
               icon="trash-2"
@@ -276,15 +290,4 @@ function Message({ message, canRemove, onRemove }: {
       </View>
     </Row>
   );
-}
-
-/** "14:32" today, "4 Oct" before that. A thread is read for what was said and
- *  roughly when, not to the second. */
-function shortTime(iso: string): string {
-  const at = new Date(iso);
-  if (Number.isNaN(at.getTime())) return '';
-  const sameDay = new Date().toDateString() === at.toDateString();
-  return sameDay
-    ? at.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
-    : at.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
 }

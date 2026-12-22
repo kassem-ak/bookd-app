@@ -26,14 +26,25 @@ export const spacing = {
   listGap: 12,
 } as const;
 
-// ---- Motion durations (board annotations) ----
+/** How wide a page gets on a desktop window: forms, sheets and full screens
+ *  read as a phone column, the tabs' lists may be a little wider. */
+export const columnWidth = { form: 480, list: 720 } as const;
+
+// ---- Motion durations ----
+// Leaving is faster than arriving: the person has already decided.
 export const motion = {
-  overlay: 280, // slide up 14px + fade
-  sheet: 250, // bottom sheet slide up + scrim fade
+  overlayIn: 220, // slide up 14px + fade
+  overlayOut: 160, // slide down 8px + fade
+  sheetIn: 280, // bottom sheet slide up + scrim fade
+  sheetOut: 200,
+  bannerIn: 180,
+  bannerOut: 120,
   fab: 250, // scroll-aware FAB: translateY 28 + fade
-  toggle: 180, // toggles / tabs 150-200ms
+  toggle: 160, // the thumb of a switch or segmented control
+  reduced: 120, // Reduce Motion: a plain fade, nothing travels
   fabTravel: 28,
   overlayTravel: 14,
+  overlayDrop: 8,
 } as const;
 
 export function useTheme() {

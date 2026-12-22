@@ -12,14 +12,19 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Circle, Defs, LinearGradient, Path, RadialGradient, Rect, Stop } from 'react-native-svg';
 import {
-  BrandIcon, BrandMark, Button, Field, Icon, IconButton, Row, VoltButton,
+  BrandIcon, BrandMark, Button, Field, Icon, Row, VoltButton,
 } from '../components/ui';
-import { SSO_LABELS, SsoProvider, signInWithProvider } from '../lib/session';
-import { getDevicePoint } from '../lib/geo';
+import { column, KeyboardSafe, useReduceMotion } from '../components/shell';
+import {
+  SIGN_IN_UNFINISHED, SSO_LABELS, SSO_PROVIDERS, SsoProvider, signInWithProvider,
+} from '../lib/session';
+import { describePoint, getDevicePoint } from '../lib/geo';
 import { track } from '../lib/analytics';
-import { AuthForm } from '../overlays/AuthOverlay';
+import { keep } from '../lib/kept';
+import { useBackCloses } from '../navigation/back';
+import { AuthForm, SSO_ICONS } from '../overlays/AuthOverlay';
 import { useStore } from '../state/store';
-import { useTheme } from '../theme';
+import { columnWidth, useTheme } from '../theme';
 
 // The front door: choose how to sign in, nothing more.
 //
@@ -29,13 +34,18 @@ import { useTheme } from '../theme';
 // which every method reaches after signing in, so the questions are the same
 // whichever button somebody pressed.
 
-export function AuthLanding() {
+export function AuthLanding({ notice }: {
+  /** Why they are here instead of signed in: a link that had expired, a sign-in
+   *  that was not finished. */
+  notice: string | null;
+}) {
   const { c, t } = useTheme();
   const insets = useSafeAreaInsets();
   const { height } = useWindowDimensions();
   const s = useStore();
   const [account, setAccount] = useState(false);
-  const [accountMode, setAccountMode] = useState<'in' | 'up'>('in');
+  const [accountMode, setAccountMode] = useState<'in' | 'up' | 'reset'>('in');
+  useBackCloses(account, () => setAccount(false));
   const [ssoBusy, setSsoBusy] = useState(false);
   const [email, setEmail] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -50,12 +60,20 @@ export function AuthLanding() {
   }, [viewedStep]);
 
 
+  const rememberSearch = () => {
+    s.set('authSeek', seek.trim());
+    s.set('discSearch', seek.trim());
+    // Signing in with a provider reloads the page, and the store with it.
+    keep('seek', seek.trim());
+  };
+
   // The provider round-trip is started from the first step, exactly as the
   // board draws it. session.ts probes the provider first, so one that is not
   // enabled yet reports that plainly instead of opening a dead browser tab.
   const socialSignIn = async (provider: SsoProvider) => {
     setSsoBusy(true);
     setError(null);
+    rememberSearch();
     try { await signInWithProvider(provider); }
     catch (err) { setError(err instanceof Error ? err.message : 'Sign-in failed. Try email instead.'); }
     finally { setSsoBusy(false); }
@@ -63,9 +81,11 @@ export function AuthLanding() {
   return (
     <View style={{ flex: 1, backgroundColor: c.bg }}>
       <AnimatedGradient />
+      <KeyboardSafe>
       <ScrollView
-        contentContainerStyle={{ paddingTop: account ? insets.top + 26 : Math.max(insets.top + 50, height * 0.32), paddingBottom: insets.bottom + 74, paddingHorizontal: 26 }}
+        contentContainerStyle={[column(columnWidth.form), { paddingTop: account ? insets.top + 26 : Math.max(insets.top + 50, height * 0.32), paddingBottom: insets.bottom + 74, paddingHorizontal: 26 }]}
         keyboardShouldPersistTaps="handled"
+        automaticallyAdjustKeyboardInsets
       >
         {account ? (
           <>
@@ -80,44 +100,45 @@ export function AuthLanding() {
             {/* The mark they just tapped, on the first thing they see. */}
             <BrandMark size={40} />
             <View style={{ height: 20 }} />
+            {notice && (
+              <View style={{ gap: 10, marginBottom: 20 }}>
+                <Text accessibilityRole="alert" style={[t.body, { color: c.danger }]}>{notice}</Text>
+                {notice !== SIGN_IN_UNFINISHED && (
+                  <Button label="Send a new link" icon="mail" onPress={() => { setAccountMode('reset'); setAccount(true); }} />
+                )}
+              </View>
+            )}
             <Text style={[t.bodySm, { color: c.txt2 }]}>Let&apos;s</Text>
             <Text style={[t.pageTitle, { color: c.txt, marginTop: 2 }]}>Get Started</Text>
             <View style={{ height: 22 }} />
             <Field value={email} onChange={setEmail} placeholder="Email" keyboardType="email-address" icon="at-sign" />
             <View style={{ height: 12 }} />
-            <Field value={seek} onChange={setSeek} placeholder="Search Coach, Mentor" icon="search" />
+            <Field value={seek} onChange={setSeek} placeholder="Search coaches or sports" icon="search" />
             <View style={{ height: 28 }} />
             {/* Straight to the account. What you are, what you do and where
                 are asked once you are in, on the same form whichever way you
                 came. */}
             <NextButton label="NEXT" accessibilityLabel="Next, create your account" onPress={() => {
-              s.set('authSeek', seek.trim());
-              s.set('discSearch', seek.trim());
+              rememberSearch();
               setAccountMode('up');
               setAccount(true);
             }} />
-            {/* All four providers ship: Apple is not optional -- the App Store
-                requires Sign in with Apple wherever other third-party sign-in
-                is offered. */}
+
             <Row gap={20} style={{ justifyContent: 'center', marginTop: 27 }}>
-              {([
-                ['facebook', 'facebook'],
-                ['google', 'google'],
-                ['azure', 'windows'],
-                ['apple', 'apple'],
-              ] as const).map(([provider, icon]) => (
+              {SSO_PROVIDERS.map((provider) => (
                 <Pressable key={provider} onPress={() => void socialSignIn(provider)} disabled={ssoBusy} accessibilityRole="button" accessibilityLabel={`Continue with ${SSO_LABELS[provider]}`} accessibilityState={{ disabled: ssoBusy }} style={{ width: 48, height: 48, borderRadius: 9, borderWidth: 1, borderColor: c.txt, alignItems: 'center', justifyContent: 'center', opacity: ssoBusy ? 0.5 : 1 }}>
-                  <BrandIcon name={icon} size={26} color={c.txt} />
+                  <BrandIcon name={SSO_ICONS[provider]} size={26} color={c.txt} />
                 </Pressable>
               ))}
             </Row>
-            {error && <Text style={[t.bodySm, { color: c.danger, marginTop: 16 }]}>{error}</Text>}
+            {error && <Text accessibilityRole="alert" style={[t.bodySm, { color: c.danger, marginTop: 16 }]}>{error}</Text>}
             <Text style={[t.bodySm, { color: c.txt2, textAlign: 'center', marginTop: 20 }]}>Free for coaches and members</Text>
             <Button label="Sign in or create account" icon="log-in" full style={{ marginTop: 12 }}
-              onPress={() => { setAccountMode('in'); setAccount(true); }} />
+              onPress={() => { rememberSearch(); setAccountMode('in'); setAccount(true); }} />
           </>
         )}
       </ScrollView>
+      </KeyboardSafe>
     </View>
   );
 }
@@ -180,20 +201,17 @@ export function LocationField({ value, onChange }: { value: string; onChange: (v
   const [locateError, setLocateError] = useState<string | null>(null);
   const iconColor = focused || value.length > 0 ? c.accent : c.txt3;
 
-  // "Use my current location" used to write a fixed "Beirut, Lebanon". It now
-  // asks the device. There is no reverse geocoder wired up, so the field takes
-  // the real coordinates; when the device will not say, the field is left alone
-  // and the failure is stated rather than papered over with a guess.
+  // A place name, never coordinates: the area is shown to everybody, and four
+  // decimals of a position is somebody's front door. When the device or the
+  // geocoder will not say, the field is left alone and the failure is stated.
   const locate = async () => {
     setLocating(true);
     setLocateError(null);
     const point = await getDevicePoint();
+    const area = point ? await describePoint(point).catch(() => null) : null;
     setLocating(false);
-    if (!point) {
-      setLocateError('Location unavailable. You can still add an area label; it will not filter results.');
-      return;
-    }
-    onChange(`${point.latitude.toFixed(4)}, ${point.longitude.toFixed(4)}`);
+    if (area) onChange(area);
+    else setLocateError('Could not find your area. Type it instead.');
   };
 
   return (
@@ -206,7 +224,7 @@ export function LocationField({ value, onChange }: { value: string; onChange: (v
         borderWidth: 1,
         borderRadius: 16,
         paddingHorizontal: 14,
-        paddingVertical: 6,
+        paddingVertical: 3,
         minHeight: 52,
       }}
       gap={10}
@@ -227,8 +245,8 @@ export function LocationField({ value, onChange }: { value: string; onChange: (v
         accessibilityRole="button"
         accessibilityLabel="Use my current location"
         accessibilityState={{ disabled: locating, busy: locating }}
-        hitSlop={14}
-        style={{ width: 28, height: 28, alignItems: 'center', justifyContent: 'center', opacity: locating ? 0.5 : 1 }}
+        aria-busy={locating}
+        style={{ width: 44, height: 44, marginRight: -8, alignItems: 'center', justifyContent: 'center', opacity: locating ? 0.5 : 1 }}
       >
         <Icon name="crosshair" size={18} color={iconColor} />
       </Pressable>
@@ -305,10 +323,12 @@ export function RadiusSlider({ value, onChange }: { value: number; onChange: (v:
 function AnimatedGradient() {
   const { c } = useTheme();
   const { width: W, height: H } = useWindowDimensions();
+  const reduce = useReduceMotion();
   const a = useRef(new Animated.Value(0)).current;
   const b = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
+    if (reduce) return;
     const loopFor = (v: Animated.Value, halfCycleMs: number) =>
       Animated.loop(
         Animated.sequence([
@@ -336,7 +356,7 @@ function AnimatedGradient() {
       a.stopAnimation();
       b.stopAnimation();
     };
-  }, [a, b]);
+  }, [a, b, reduce]);
 
   const blobW = W * 1.2;
   const voltH = H * 0.8;

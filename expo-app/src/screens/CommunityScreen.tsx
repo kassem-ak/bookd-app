@@ -210,7 +210,7 @@ export function CommunityScreen() {
               key={ev.id}
               ev={ev}
               manages={s.canModerateCommunity(ev.communityId)}
-              onPress={() => s.openEvent(ev.id, null)}
+              onPress={() => s.openEvent(ev.id)}
               onDelete={() => void (async () => {
                 try {
                   await deleteEvent(ev.id);
@@ -233,7 +233,7 @@ export function CommunityScreen() {
       )}
       <View style={{ gap: 11 }}>
         {communities.map((cm) => (
-          <CommunityCard key={cm.id} cm={cm} joined={s.joinedCommunities.includes(cm.id)} pending={s.pendingCommunities.includes(cm.id)} role={s.currentCommunityRole(cm.id)} onOpen={() => { s.set('communityId', cm.id); s.set('overlay', 'communityProfile'); }} onToggle={() => s.toggleCommunity(cm.id)} />
+          <CommunityCard key={cm.id} cm={cm} joined={s.joinedCommunities.includes(cm.id)} pending={s.pendingCommunities.includes(cm.id)} role={s.currentCommunityRole(cm.id)} onOpen={() => s.openOverlay('communityProfile', { communityId: cm.id })} onToggle={() => s.toggleCommunity(cm.id)} />
         ))}
       </View>
     </ScrollView>

@@ -14,13 +14,15 @@ import { confirmsDeletion, deleteAccount, DELETE_WORD } from '../lib/session';
 import { fetchMyProfile, Profile, saveMyProfile, setMyArea, setMyShareLevel, ShareLevel, shareMyLocation, stopSharingMyLocation } from '../lib/profiles';
 import { describePoint, refreshDevicePoint } from '../lib/geo';
 import { initials } from '../state/models';
-import { errorMessage, useStore } from '../state/store';
+import { errorMessage, stillHere, useStore } from '../state/store';
 import { alpha, useTheme } from '../theme';
 
 export function EditProfileOverlay() {
   const { c, t } = useTheme();
   const s = useStore();
   const [profile, setProfile] = useState<Profile | null>(null);
+  // As it is on the server, to know whether leaving would lose anything.
+  const [stored, setStored] = useState<Profile | null>(null);
   const [photo, setPhoto] = useState<PickedAvatar | null>(null);
   const [busy, setBusy] = useState(false);
   const saving = useRef(false);
@@ -39,7 +41,7 @@ export function EditProfileOverlay() {
     let active = true;
     setError(null);
     setProfile(null);
-    fetchMyProfile().then((value) => { if (active) setProfile(value); })
+    fetchMyProfile().then((value) => { if (active) { setProfile(value); setStored(value); } })
       .catch((e) => { if (active) setError(errorMessage(e)); });
     return () => { active = false; };
   }, [attempt, s.authUid]);
@@ -77,6 +79,7 @@ export function EditProfileOverlay() {
       if (area) {
         await setMyArea(area);
         setProfile((current) => (current ? { ...current, city: area } : current));
+        setStored((current) => (current ? { ...current, city: area } : current));
         useStore.getState().set('authLoc', area);
       }
     } catch (e) { setError(errorMessage(e)); }
@@ -110,6 +113,9 @@ export function EditProfileOverlay() {
     finally { setLocating(false); }
   };
 
+  const draftOf = (p: Profile | null) => p && JSON.stringify([p.name, p.bio, p.city, p.socials, p.sportIds]);
+  const dirty = photo !== null || draftOf(profile) !== draftOf(stored);
+
   const removeAccount = async () => {
     if (deleting || busy || picking) return;
     setDeleting(true);
@@ -132,6 +138,7 @@ export function EditProfileOverlay() {
     saving.current = true;
     setBusy(true);
     setError(null);
+    const here = stillHere();
     try {
       await saveMyProfile(profile);
       const avatarUrl = photo ? await uploadAvatar(photo, profile.id) : profile.avatarUrl;
@@ -142,7 +149,7 @@ export function EditProfileOverlay() {
       state.set('authLoc', profile.city.trim());
       state.set('profileRevision', state.profileRevision + 1);
       await state.refreshRole();
-      state.closeOverlay();
+      if (here()) state.closeOverlay();
     } catch (e) {
       // Writes span tables/storage, so keep the draft visible and retryable.
       setError(`Some profile changes may already be saved. ${errorMessage(e)} Retry to finish saving.`);
@@ -152,7 +159,7 @@ export function EditProfileOverlay() {
     }
   };
   return (
-    <OverlayScaffold header={<OverlayHeader title="Edit profile" subtitle="Free for coaches and members" onBack={() => { if (!busy && !picking) s.closeOverlay(); }} />}
+    <OverlayScaffold header={<OverlayHeader title="Edit profile" subtitle="Free for coaches and members" dirty={dirty} onBack={() => { if (!busy && !picking) s.closeOverlay(); }} />}
       bottomBar={profile ? <View style={{ padding: 16, gap: 10 }}>
         {/* Beside the button that caused it. The copy at the top of the form
             stays for the load failure, which is a different thing. */}
@@ -270,7 +277,7 @@ export function EditProfileOverlay() {
           <GroupRule label="Account" />
           <SectionHeading>Delete account</SectionHeading>
           <Text style={[t.bodySm, { color: c.txt2 }]}>
-            Your profile, photo and personal data are removed and you will not be able to sign in again.
+            Your profile, photos and personal details are removed, sessions you booked are cancelled, and you will not be able to sign in again.
           </Text>
           {/* The page carries the plain button; the sheet carries the warning
               and the word. A form asking you to type "delete" sitting open on a
@@ -293,7 +300,7 @@ export function EditProfileOverlay() {
           >
             {error && <Text accessibilityRole="alert" style={[t.bodySm, { color: c.danger }]}>{error}</Text>}
             <Text style={[t.bodySm, { color: c.txt2 }]}>
-              Your profile, photo and personal data are removed and you will not be able to sign in again. Sessions you have already had stay on the other person's record, because they are their history too.
+              Your profile, photos and personal details are removed, sessions you booked are cancelled, and you will not be able to sign in again. Sessions you have already had stay on the other person's record, because they are their history too.
             </Text>
             <Text style={[t.caption, { color: c.txt3 }]}>
               Type <Text style={{ color: c.danger }}>{DELETE_WORD}</Text> to confirm.

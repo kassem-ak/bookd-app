@@ -1,12 +1,17 @@
 import React, { useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
-import { OverlayHeader, OverlayScaffold } from '../components/Overlay';
 import {
   BrandIcon, BrandName, Button, Field, Icon, Row, SectionHeading, VoltButton,
 } from '../components/ui';
-import { resetPassword, signInEmail, signInWithProvider, signUpEmail, SSO_LABELS, SsoProvider } from '../lib/session';
+import {
+  resetPassword, signInEmail, signInWithProvider, signUpEmail, SSO_LABELS, SSO_PROVIDERS, SsoProvider,
+} from '../lib/session';
 import { analyticsErrorCode, track } from '../lib/analytics';
 import { useTheme } from '../theme';
+
+export const SSO_ICONS: Record<SsoProvider, BrandName> = {
+  facebook: 'facebook', google: 'google', azure: 'windows', apple: 'apple',
+};
 
 // Shared email/password + SSO form. Used by the AuthLanding gate, which is the
 // only way into the app. Calls onDone() after a successful sign-in.
@@ -15,7 +20,7 @@ import { useTheme } from '../theme';
 // they do, where -- is asked on CompleteRegistration once they are in, the same
 // form for every method. It used to be asked here too, which meant email
 // sign-ups answered it twice and single-sign-on never answered it at all.
-export function AuthForm({ onDone, initialEmail = '', initialMode = 'in' }: { onDone: () => void; initialEmail?: string; initialMode?: 'in' | 'up' }) {
+export function AuthForm({ onDone, initialEmail = '', initialMode = 'in' }: { onDone: () => void; initialEmail?: string; initialMode?: 'in' | 'up' | 'reset' }) {
   const { c, t } = useTheme();
   const [mode, setMode] = useState<'in' | 'up' | 'reset'>(initialMode);
   const [name, setName] = useState('');
@@ -29,11 +34,14 @@ export function AuthForm({ onDone, initialEmail = '', initialMode = 'in' }: { on
   const canSubmit =
     !busy &&
     email.trim().includes('@') &&
-    (mode === 'reset' || (password.length >= 8 &&
-    (mode === 'in' || name.trim().length > 1)));
+    // The length is a rule for a new password. An old one is whatever it is.
+    (mode === 'reset' || (mode === 'in' ? password.length > 0 : password.length >= 8 && name.trim().length > 1));
+  const missing = !email.trim().includes('@') ? 'Enter your email'
+    : mode === 'up' && name.trim().length < 2 ? 'Enter your name'
+    : mode === 'in' ? 'Enter your password' : 'Use at least 8 characters';
 
   const submit = async () => {
-    if (!canSubmit) return;
+    if (!canSubmit || busy) return;
     setBusy(true);
     setError(null);
     try {
@@ -86,7 +94,7 @@ export function AuthForm({ onDone, initialEmail = '', initialMode = 'in' }: { on
         </View>
         <Text style={[t.overlayTitle, { fontSize: 24, color: c.txt, marginTop: 18 }]}>Check your email</Text>
         <Text style={[t.bodyLg, { color: c.txt2, marginTop: 8, textAlign: 'center' }]}>
-          We sent a password reset link to {email.trim()}. Open it to set a new password, then sign in here.
+          If {email.trim()} has an account, a link is on its way. Open it on this device to choose a new password.
         </Text>
         <Button label="Back to sign in" icon="arrow-left" style={{ marginTop: 18 }}
           onPress={() => { setResetSent(false); setMode('in'); }} />
@@ -122,19 +130,14 @@ export function AuthForm({ onDone, initialEmail = '', initialMode = 'in' }: { on
           Enter your email and we'll send you a link to reset your password.
         </Text>
       )}
-      {/* SSO — Facebook, Google, Microsoft and Apple in a 2x2 grid. */}
+      {/* SSO — two to a row. */}
       {mode !== 'reset' && (
         <>
-          <View style={{ gap: 12 }}>
-            <Row gap={12}>
-              <SsoButton provider="facebook" icon="facebook" onPress={sso} disabled={busy} />
-              <SsoButton provider="google" icon="google" onPress={sso} disabled={busy} />
-            </Row>
-            <Row gap={12}>
-              <SsoButton provider="azure" icon="windows" onPress={sso} disabled={busy} />
-              <SsoButton provider="apple" icon="apple" onPress={sso} disabled={busy} />
-            </Row>
-          </View>
+          <Row gap={12} style={{ flexWrap: 'wrap' }}>
+            {SSO_PROVIDERS.map((provider) => (
+              <SsoButton key={provider} provider={provider} icon={SSO_ICONS[provider]} onPress={sso} disabled={busy} />
+            ))}
+          </Row>
 
           <Row style={{ marginVertical: 20 }} gap={12}>
             <View style={{ flex: 1, height: 1, backgroundColor: c.line }} />
@@ -157,7 +160,7 @@ export function AuthForm({ onDone, initialEmail = '', initialMode = 'in' }: { on
         <>
           <View style={{ height: 20 }} />
           <SectionHeading style={{ marginBottom: 11 }}>Password</SectionHeading>
-          <Field value={password} onChange={setPassword} placeholder="8+ characters" secure icon="lock" />
+          <Field value={password} onChange={setPassword} placeholder="8+ characters" secure icon="lock" onSubmit={() => void submit()} />
         </>
       )}
 
@@ -168,7 +171,7 @@ export function AuthForm({ onDone, initialEmail = '', initialMode = 'in' }: { on
 
       <View style={{ height: 22 }} />
       <VoltButton
-        label={mode === 'reset' ? 'Send reset link' : mode === 'in' ? 'Sign in' : 'Create account'}
+        label={!canSubmit && !busy ? missing : mode === 'reset' ? 'Send reset link' : mode === 'in' ? 'Sign in' : 'Create account'}
         icon={mode === 'reset' ? 'mail' : mode === 'in' ? 'log-in' : 'user-plus'}
         busy={busy}
         busyLabel="Please wait…"
@@ -222,7 +225,8 @@ function SsoButton({
       accessibilityLabel={`Continue with ${label}`}
       accessibilityState={{ disabled }}
       style={{
-        flex: 1,
+        flexGrow: 1,
+        flexBasis: '40%',
         height: 52,
         borderRadius: 15,
         backgroundColor: c.surface,

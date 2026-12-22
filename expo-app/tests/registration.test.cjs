@@ -56,7 +56,7 @@ test('a provider photo is only taken over https', () => {
 
 // --- the gate ----------------------------------------------------------------
 
-function renderRoot({ registration, failProfile = false, lockOn = false }) {
+function renderRoot({ registration, failProfile = false, lockOn = false, account = { state: 'active', until: null } }) {
   // Mutable, like the database: once the form is finished the profile row exists.
   const current = { registration, lockOn };
   const slots = [];
@@ -88,12 +88,16 @@ function renderRoot({ registration, failProfile = false, lockOn = false }) {
   useStore.getState = () => state;
   const dependencies = {
     react,
-    'react-native': { View: 'View', Text: 'Text', Pressable: 'Pressable' },
+    'react-native': { Platform: { OS: 'ios' }, View: 'View', Text: 'Text', Pressable: 'Pressable' },
     'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0, bottom: 0 }) },
-    '../theme': { useTheme: () => ({ c: {} }) },
+    '../theme': { useTheme: () => ({ c: {} }), columnWidth: {} },
+    '../components/shell': { column: () => ({}) },
+    '../screens/BiometricLock': { BiometricLock: 'BiometricLock', useLockWhenAway() {} },
+    '../lib/kept': { keep() {}, kept: () => null, take: () => null },
+    './history': { restorePlace() {}, useBack() {}, useLinks() {} },
     '../components/ui': { Button: 'Button', BrandMark: 'BrandMark' },
     '../state/store': { useStore, errorMessage: (error) => error.message },
-    '../lib/session': { ensureAppSession: async () => {}, signOutUser: async () => {} },
+    '../lib/session': { onProofSettled: () => () => {}, proofFor: () => 'none', openAuthLink: async () => null, ensureAppSession: async () => {}, NotSignedInError: Error, fetchAccountState: async () => account, signOutUser: async () => {} },
     '../lib/supabase': { assertSupabaseConfigured() {}, supabase: { auth: {
       onAuthStateChange: () => ({ data: { subscription: { unsubscribe() {} } } }),
     } } },
@@ -177,4 +181,26 @@ test('with the lock off, the app opens as before', async () => {
   const root = renderRoot({ registration: { complete: true, prefill: PREFILL }, lockOn: false });
   const tree = await root.settle();
   assert.ok(root.nodes(tree).some((node) => node.type === 'DiscoverScreen'));
+});
+
+// --- an account that has been stopped ------------------------------------------
+
+test('a suspended account is told until when, and can only sign out', async () => {
+  const root = renderRoot({
+    registration: { complete: true, prefill: PREFILL },
+    account: { state: 'suspended', until: '2027-01-15T12:00:00Z' },
+  });
+  const tree = await root.settle();
+  assert.match(JSON.stringify(tree), /Your account is suspended until .*2027/);
+  assert.ok(!root.nodes(tree).some((node) => node.type === 'DiscoverScreen'));
+  assert.ok(root.nodes(tree).some((node) => node.props.label === 'Sign out'));
+});
+
+// Setup fails for a stopped account: every read is refused. The reason must win.
+test('a banned account is told so even when setup fails', async () => {
+  const root = renderRoot({
+    registration: { complete: true, prefill: PREFILL }, failProfile: true,
+    account: { state: 'banned', until: null },
+  });
+  assert.match(JSON.stringify(await root.settle()), /Your account is banned/);
 });

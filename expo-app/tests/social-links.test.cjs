@@ -176,3 +176,9 @@ test('a changed website counts as a change', () => {
   assert.equal(socialsDiffer(NO_SOCIALS, { ...NO_SOCIALS, website: 'https://bookd.com' }), true);
   assert.equal(socialsDiffer(NO_SOCIALS, { ...NO_SOCIALS, tiktok: 'x' }), true);
 });
+
+test('a facebook profile.php link keeps the profile number', () => {
+  const { normaliseHandle } = load();
+  assert.equal(normaliseHandle('https://www.facebook.com/profile.php?id=100012345678'), '100012345678');
+  assert.equal(normaliseHandle('facebook.com/profile.php?sk=about&id=42'), '42');
+});

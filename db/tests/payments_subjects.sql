@@ -20,6 +20,9 @@ begin
   values ('zz-pay-venue-owned', 'ZZ Pay Venue Owned', 'Beirut', 'Paddle', 'open', 0, 'UTC', '00:00', '23:59', v_owner) returning id into v_venue2;
   insert into courts (venue_id, name, price_cents_per_hour, active) values (v_venue2, 'ZZ OWNED COURT', 3000, true) returning id into v_court2;
   insert into coach_profiles (user_id, headline, price_cents) values (v_coach, 'ZZ pay coach', 5000);
+  insert into coach_availability (coach_id, weekday, slot)
+  select v_coach, d, to_char(timestamp '2000-01-01' + m * interval '30 minutes', 'FMHH12:MI AM')
+    from generate_series(0, 6) d, generate_series(0, 47) m;
   insert into packages (coach_id, sessions, price_cents, active) values (v_coach, 4, 20000, true) returning id into v_pkg;
   insert into packages (coach_id, sessions, price_cents, active) values (v_coach, 4, 20000, true) returning id into v_pkg2;
   insert into packages (coach_id, sessions, price_cents, active) values (v_coach, 4, 20000, true) returning id into v_pkg3;
@@ -85,8 +88,8 @@ begin
   -- 7. Package: one payment for the pack; per-session releases; refund capped at what is held.
   set local role authenticated;
   perform book_package_sessions(v_coach, v_pkg, jsonb_build_array(
-    jsonb_build_object('at', v_slot + interval '10 days', 'label', 'A'),
-    jsonb_build_object('at', v_slot + interval '11 days', 'label', 'B')));
+    jsonb_build_object('at', v_slot + interval '10 days'),
+    jsonb_build_object('at', v_slot + interval '11 days')));
   set local role service_role;
   select p.id into v_pay from payments p where p.kind = 'package' and p.payer_id = v_me;
   select count(*) into v_n from bookings where client_id = v_me and package_id = v_pkg and status = 'pending';
@@ -95,12 +98,16 @@ begin
   perform payments_mark_held(v_pay, 'zz_sub_7', 0, null);
   select count(*) into v_n from bookings where client_id = v_me and package_id = v_pkg and status = 'confirmed';
   if v_n <> 2 then raise exception 'FAIL 7b: paying did not confirm both pack bookings'; end if;
-  update bookings set status = 'completed' where client_id = v_me and package_id = v_pkg and slot_label = 'A';
+  update bookings set status = 'completed' where client_id = v_me and package_id = v_pkg and scheduled_for = v_slot + interval '10 days';
   if (select amount_cents from payment_releases where payment_id = v_pay) <> 5000 then raise exception 'FAIL 7c: per-session release'; end if;
   insert into package_cancellations (client_id, coach_id, package_id, status, refund_cents)
   values (v_me, v_coach, v_pkg, 'approved', 999999);
   if (select sum(amount_cents) from refunds where payment_id = v_pay) <> 15000 then
     raise exception 'FAIL 7d: pack refund % not capped at the 15000 still held', (select sum(amount_cents) from refunds where payment_id = v_pay);
+  end if;
+
+  if exists (select 1 from bookings where package_id = v_pkg and status = 'confirmed') then
+    raise exception 'FAIL 7e: a session of the cancelled pack is still booked';
   end if;
 
   -- 8. A court at a venue with no owner cannot be paid for.
@@ -129,7 +136,7 @@ begin
 
   -- 10. A pack's only session is cancelled and booked again: no second charge, same payment.
   perform book_package_sessions(v_coach, v_pkg2, jsonb_build_array(
-    jsonb_build_object('at', v_slot + interval '40 days', 'label', 'A')));
+    jsonb_build_object('at', v_slot + interval '40 days')));
   set local role service_role;
   select payment_id into v_p1 from bookings where client_id = v_me and package_id = v_pkg2;
   if v_p1 is null then raise exception 'FAIL 10: pack booking is not bound to its payment'; end if;
@@ -138,7 +145,7 @@ begin
   set local role authenticated;
   update bookings set status = 'cancelled' where client_id = v_me and package_id = v_pkg2;
   perform book_package_sessions(v_coach, v_pkg2, jsonb_build_array(
-    jsonb_build_object('at', v_slot + interval '41 days', 'label', 'B')));
+    jsonb_build_object('at', v_slot + interval '41 days')));
   set local role service_role;
   select count(*) into v_n from payments p join bookings f on f.id = p.subject_id
    where p.kind = 'package' and p.payer_id = v_me and f.package_id = v_pkg2;
@@ -155,8 +162,8 @@ begin
   -- 11. Cancelling a free sibling of an unpaid pack keeps the purchase; cancelling the subject ends it.
   set local role authenticated;
   perform book_package_sessions(v_coach, v_pkg3, jsonb_build_array(
-    jsonb_build_object('at', v_slot + interval '50 days', 'label', 'A'),
-    jsonb_build_object('at', v_slot + interval '51 days', 'label', 'B')));
+    jsonb_build_object('at', v_slot + interval '50 days'),
+    jsonb_build_object('at', v_slot + interval '51 days')));
   set local role service_role;
   select p.id, p.subject_id into v_pay, v_booking from payments p
    where p.kind = 'package' and p.payer_id = v_me and p.subject_id in (select id from bookings where package_id = v_pkg3);
@@ -286,8 +293,8 @@ begin
   -- 16. Cancelling a paid pack with no completed session refunds its full price and cancels its sessions.
   set local role authenticated;
   perform book_package_sessions(v_coach, v_pkg4, jsonb_build_array(
-    jsonb_build_object('at', v_slot + interval '60 days', 'label', 'A'),
-    jsonb_build_object('at', v_slot + interval '61 days', 'label', 'B')));
+    jsonb_build_object('at', v_slot + interval '60 days'),
+    jsonb_build_object('at', v_slot + interval '61 days')));
   set local role service_role;
   select payment_id into v_pay from bookings where client_id = v_me and package_id = v_pkg4 and payment_id is not null limit 1;
   perform payments_begin_charge(v_pay);
@@ -329,13 +336,13 @@ begin
   set local role authenticated;
   perform set_config('request.jwt.claims', json_build_object('sub', v_auth::text, 'role', 'authenticated')::text, true);
   perform book_package_sessions(v_coach, v_pkg5, jsonb_build_array(
-    jsonb_build_object('at', v_slot + interval '80 days', 'label', 'A'),
-    jsonb_build_object('at', v_slot + interval '81 days', 'label', 'B')));
+    jsonb_build_object('at', v_slot + interval '80 days'),
+    jsonb_build_object('at', v_slot + interval '81 days')));
   set local role service_role;
   select payment_id into v_pay from bookings where client_id = v_me and package_id = v_pkg5 and payment_id is not null limit 1;
   perform payments_begin_charge(v_pay);
   perform payments_mark_held(v_pay, 'zz_sub_18', 0, null);
-  update bookings set status = 'completed' where client_id = v_me and package_id = v_pkg5 and slot_label = 'A';
+  update bookings set status = 'completed' where client_id = v_me and package_id = v_pkg5 and scheduled_for = v_slot + interval '80 days';
   if (select amount_cents from payment_releases where payment_id = v_pay) <> 5000 then raise exception 'FAIL 18: per-session release'; end if;
   insert into package_cancellations (client_id, coach_id, package_id, status, refund_cents)
   values (v_me, v_coach, v_pkg5, 'approved', 9000) returning id into v_cancel;
@@ -356,7 +363,7 @@ begin
   -- 19. A free cancel refunds what was paid, not today's listing price, and releases nothing to the coach.
   set local role authenticated;
   perform book_package_sessions(v_coach, v_pkg6, jsonb_build_array(
-    jsonb_build_object('at', v_slot + interval '90 days', 'label', 'A')));
+    jsonb_build_object('at', v_slot + interval '90 days')));
   set local role service_role;
   select payment_id into v_pay from bookings where client_id = v_me and package_id = v_pkg6 and payment_id is not null limit 1;
   if (select price_cents from payments where id = v_pay) <> 20000 then raise exception 'FAIL 19: pack payment is not 20000'; end if;
@@ -544,6 +551,75 @@ begin
       raise exception 'FAIL 24c: owner of the community is pending on their own event';
     end if;
     if exists (select 1 from payments where subject_id = v_ev24) then raise exception 'FAIL 24d: a payment opened for the owner''s own event'; end if;
+  end;
+
+  -- 25. A pack bought twice is paid for twice, and each purchase has its own payment.
+  declare v_pkg25 uuid; v_p25 uuid; v_p25b uuid; v_at timestamptz := v_slot + interval '130 days';
+  begin
+    set local role service_role;
+    insert into packages (coach_id, sessions, price_cents, active) values (v_coach, 2, 10000, true) returning id into v_pkg25;
+    set local role authenticated;
+    perform set_config('request.jwt.claims', json_build_object('sub', v_auth::text, 'role', 'authenticated')::text, true);
+    perform book_package_sessions(v_coach, v_pkg25, jsonb_build_array(
+      jsonb_build_object('at', v_at), jsonb_build_object('at', v_at + interval '1 day')));
+    set local role service_role;
+    select distinct payment_id into v_p25 from bookings where package_id = v_pkg25;
+    select count(*) into v_n from notifications where user_id = v_coach and body = private.session_when(v_at);
+    if v_n <> 0 then raise exception 'FAIL 25: the coach was told about an unpaid booking'; end if;
+    perform payments_begin_charge(v_p25);
+    perform payments_mark_held(v_p25, 'zz_sub_25', 0, null);
+    select count(*) into v_n from notifications where user_id = v_coach and body = private.session_when(v_at);
+    if v_n <> 1 then raise exception 'FAIL 25b: % notices to the coach once paid, expected 1', v_n; end if;
+    set local role authenticated;
+    perform book_package_sessions(v_coach, v_pkg25, jsonb_build_array(jsonb_build_object('at', v_at + interval '2 days')));
+    set local role service_role;
+    select payment_id into v_p25b from bookings where package_id = v_pkg25 and status = 'pending';
+    if v_p25b is null or v_p25b = v_p25 then raise exception 'FAIL 25c: the second purchase has no payment of its own'; end if;
+    if (select price_cents from payments where id = v_p25b) <> 10000 then raise exception 'FAIL 25d: second purchase price'; end if;
+
+    -- 25e. The second checkout expires: only that purchase ends, and the member is told once.
+    update payments set expires_at = now() - interval '1 second' where id = v_p25b;
+    select count(*) into v_n from notifications where user_id = v_me and title like '%was not paid in time';
+    perform set_config('request.jwt.claims', '', true);
+    perform private.fail_payment(v_p25b, 'expired');
+    if (select count(*) from client_package_balances where package_id = v_pkg25) <> 1 then raise exception 'FAIL 25e: the unpaid purchase is still there'; end if;
+    if (select count(*) from bookings where package_id = v_pkg25 and status = 'confirmed') <> 2 then raise exception 'FAIL 25f: the paid purchase was touched'; end if;
+    if (select count(*) from notifications where user_id = v_me and title like '%was not paid in time') <> v_n + 1 then
+      raise exception 'FAIL 25g: the member was not told once that the checkout expired';
+    end if;
+  end;
+
+  -- 26. One of two sessions done: a refund above what BOOK'D still holds is refused, not cut down.
+  declare v_pkg26 uuid; v_p26 uuid; v_r26 uuid;
+  begin
+    insert into packages (coach_id, sessions, price_cents, active) values (v_coach, 2, 10000, true) returning id into v_pkg26;
+    set local role authenticated;
+    perform set_config('request.jwt.claims', json_build_object('sub', v_auth::text, 'role', 'authenticated')::text, true);
+    perform book_package_sessions(v_coach, v_pkg26, jsonb_build_array(jsonb_build_object('at', v_slot + interval '140 days')));
+    set local role service_role;
+    select payment_id into v_p26 from bookings where package_id = v_pkg26;
+    perform payments_begin_charge(v_p26);
+    perform payments_mark_held(v_p26, 'zz_sub_26', 0, null);
+    update bookings set status = 'completed' where package_id = v_pkg26;
+    set local role authenticated;
+    insert into package_cancellations (client_id, coach_id, package_id) values (v_me, v_coach, v_pkg26) returning id into v_r26;
+    if pack_refund_limit(v_r26) is distinct from 5000 then raise exception 'FAIL 26: limit %', pack_refund_limit(v_r26); end if;
+    begin
+      perform offer_package_refund(v_r26, 8000, null);
+      raise exception 'FAIL 26b: an offer above the held amount was accepted';
+    exception when others then
+      get stacked diagnostics v_err = message_text;
+      if v_err like 'FAIL%' then raise; end if;
+      if v_err not like 'BOOK''D holds $50.00 for this pack%' then raise exception 'FAIL 26c: %', v_err; end if;
+    end;
+    perform offer_package_refund(v_r26, 3750, null);
+    perform set_config('request.jwt.claims', json_build_object('sub', v_coach_auth::text, 'role', 'authenticated')::text, true);
+    perform accept_package_refund(v_r26);
+    set local role service_role;
+    if (select sum(amount_cents) from refunds where payment_id = v_p26) <> 3750 then raise exception 'FAIL 26d: refund is not the agreed 3750'; end if;
+    if not exists (select 1 from notifications where user_id = v_me and body = '$37.50 goes back to how the pack was paid.') then
+      raise exception 'FAIL 26e: the member was not told what goes back';
+    end if;
   end;
 
   raise exception 'ALL PAYMENTS SUBJECT CHECKS PASSED';

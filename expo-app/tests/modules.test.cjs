@@ -15,7 +15,7 @@ test('a released module is reachable', () => {
 });
 
 test('a failed lookup shows nothing rather than everything', () => {
-  // fetchVisibleModules returns [] on error or malformed payload.
+  // Root keeps what it had when fetchVisibleModules throws, which starts as [].
   const onError = [];
   assert.equal(onError.length, 0);
   for (const key of ['discover', 'maps', 'community', 'chat', 'courts', 'shop']) {

@@ -13,6 +13,9 @@ begin
   select id into v_c1 from users where auth_id = v_c1_auth;
   select id into v_c2 from users where auth_id = v_c2_auth;
   insert into coach_profiles (user_id, headline, price_cents) values (v_c1, 'ZZ promo coach 1', 10000), (v_c2, 'ZZ promo coach 2', 10000);
+  insert into coach_availability (coach_id, weekday, slot)
+  select c, d, to_char(timestamp '2000-01-01' + m * interval '30 minutes', 'FMHH12:MI AM')
+    from unnest(array[v_c1, v_c2]) c, generate_series(0, 6) d, generate_series(0, 47) m;
   insert into coach_promos (coach_id, code, pct) values (v_c1, 'COACH20', 20), (v_c2, 'ZZFREE', 100);
   insert into platform_promos (code, pct, audience) values ('WELCOME50', 50, 'all'), ('NEWBIE', 10, 'new'), ('FREE100', 100, 'all'),
     ('TWICE10', 10, 'all'), ('FREE100B', 100, 'all'), ('PACKFREE', 100, 'all'), ('PACKHALF', 50, 'all');
@@ -39,7 +42,7 @@ begin
   end if;
 
   -- 2. The same coach code on another coach's session.
-  v_booking := create_booking_for_coach(v_c2, v_slot, 'ZZ promo 2', null, null);
+  v_booking := create_booking_for_coach(v_c2, v_slot + interval '3 hours', 'ZZ promo 2', null, null);
   select id into v_pay from payments where kind = 'session' and subject_id = v_booking;
   begin
     perform apply_promo_code(v_pay, 'COACH20');
@@ -184,6 +187,14 @@ begin
   set local role service_role;
   if (select status from payments where id = v_pay) <> 'closed' then raise exception 'FAIL 6g: cancelled free payment is %', (select status from payments where id = v_pay); end if;
 
+  -- 6h. Nothing was spent on that session, so the code can be used again.
+  set local role authenticated;
+  v_booking := create_booking_for_coach(v_c2, v_slot + interval '3 days', 'ZZ promo 6h', null, null);
+  select id into v_pay from payments where kind = 'session' and subject_id = v_booking;
+  select * into v_q from apply_promo_code(v_pay, 'ZZFREE');
+  if v_q.price_cents <> 0 then raise exception 'FAIL 6h: price % with the code used again', v_q.price_cents; end if;
+  update bookings set status = 'cancelled' where id = v_booking;
+
   -- 10. One code on two open checkouts: the second is refused while the first holds it.
   set local role authenticated;
   v_booking := create_booking_for_coach(v_c1, v_slot + interval '4 days', 'ZZ promo 10a', null, null);
@@ -224,9 +235,9 @@ begin
     raise exception 'FAIL 11b: payee balance % after the disputed free session', (select balance_cents from ledger_balances where code = 'payee:' || v_c1);
   end if;
 
-  -- 12. Members see their own redemptions.
+  -- 12. Members see their own redemptions. The one from 6g was given back in 6h.
   set local role authenticated;
-  if (select count(*) from promo_redemptions) <> 4 then raise exception 'FAIL 12: member sees % redemptions', (select count(*) from promo_redemptions); end if;
+  if (select count(*) from promo_redemptions) <> 3 then raise exception 'FAIL 12: member sees % redemptions', (select count(*) from promo_redemptions); end if;
 
   -- 13. A coach code on a court checkout.
   perform reserve_court(v_court, v_slot + interval '7 days', 1, 'Single', false);
@@ -257,7 +268,7 @@ begin
   -- 15. A 100% code cannot make a session pack free; a 50% code still applies.
   set local role authenticated;
   perform book_package_sessions(v_c1, v_pkg, jsonb_build_array(
-    jsonb_build_object('at', v_slot + interval '8 days', 'label', 'A')));
+    jsonb_build_object('at', v_slot + interval '8 days')));
   select payment_id into v_pay from bookings where client_id = v_me and package_id = v_pkg and payment_id is not null limit 1;
   begin
     perform apply_promo_code(v_pay, 'PACKFREE');

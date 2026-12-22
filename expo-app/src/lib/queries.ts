@@ -9,7 +9,6 @@ import { CoachPkg, Person } from '../state/models';
 import { GeoPoint, parseGeoPoint } from './geo';
 
 export type DiscoverSort = 'rating' | 'price' | 'distance';
-export type EventKind = 'Meetup' | 'Event';
 
 export type CartCheckoutItem = {
   product_id: string;
@@ -324,8 +323,9 @@ export async function fetchEvents() {
   const { data, error } = await supabase
     .from('events')
     .select('id, community_id, subgroup_id, type, title, starts_at, when_label, location, attendees_count, community:communities(slug), host:users!events_host_id_fkey(name)')
-    // Label-only events have no timestamp and must remain discoverable.
-    .or(`starts_at.gte.${new Date().toISOString()},starts_at.is.null`)
+    // An event stays listed for three hours after it starts, then drops out.
+    // Label-only events (the published app's) have no time and stay.
+    .or(`starts_at.gte.${new Date(Date.now() - 3 * 3600_000).toISOString()},starts_at.is.null`)
     .order('starts_at', { ascending: true, nullsFirst: false });
   if (error) throw error;
   return data;
@@ -336,6 +336,8 @@ export async function fetchEventSuggestions() {
   const { data, error } = await supabase
     .from('event_suggestions')
     .select('id, community_id, type, title, when_label, location, status, community:communities(slug), requester:users!event_suggestions_proposed_by_fkey(name)')
+    // A declined suggestion is answered; it would read as still pending.
+    .neq('status', 'dismissed')
     .order('created_at', { ascending: false });
   if (error) throw error;
   return data;
@@ -428,27 +430,6 @@ export async function updateCommunityAbout(communityId: string, about: string) {
   }));
 }
 
-export async function createEvent(communityId: string, type: EventKind, title: string, whenLabel: string, location = 'TBD') {
-  return firstRow(await callRpc<unknown[]>('create_event_for_community', {
-    p_community: communityId,
-    p_type: type,
-    p_title: title,
-    p_when_label: whenLabel,
-    p_location: location,
-  }));
-}
-
-// --- Member submits an event suggestion (RLS: any community member) ---
-export async function suggestEvent(communityId: string, type: EventKind, title: string, whenLabel: string, location = 'TBD') {
-  return firstRow(await callRpc<unknown[]>('submit_event_suggestion_for_community', {
-    p_community: communityId,
-    p_type: type,
-    p_title: title,
-    p_when_label: whenLabel,
-    p_location: location,
-  }));
-}
-
 // --- Manager approves a suggestion -> real event (RLS: managers only) ---
 export async function approveSuggestion(suggestionId: string) {
   return callRpc<string>('approve_event_suggestion', { p_suggestion: suggestionId });
@@ -500,9 +481,20 @@ async function resolveCoachId(coach: { id: string; name: string }) {
   throw new Error(`${coach.name} is not bookable yet.`);
 }
 
+/** The start of every live session this coach has from an hour ago on, as
+ *  epoch milliseconds, so the picker can leave those times out. Instants only:
+ *  who booked them is not anybody else's business. Empty before the migration
+ *  that adds `coach_busy_times`; the server still refuses a clash. */
+export async function fetchCoachBusyTimes(coachId: string): Promise<number[]> {
+  if (!UUID_RE.test(coachId)) return [];
+  const { data, error } = await supabase.rpc('coach_busy_times', { p_coach: coachId });
+  if (error) return [];
+  return ((data ?? []) as string[]).map((at) => Date.parse(at)).filter((at) => !Number.isNaN(at));
+}
+
 /** A coach's saved weekly schedule, keyed 0=Mon..6=Sun to match
- *  `coach_availability.weekday`. `null` means the coach has not set one, which
- *  `create_booking_for_coach` treats as open — so the picker must too. */
+ *  `coach_availability.weekday`. `null` means the coach has not set one, and
+ *  then nobody can book them until they do. */
 export async function fetchCoachAvailability(
   coachId: string,
 ): Promise<{ week: Record<number, string[]>; notes: SlotNotes } | null> {

@@ -38,12 +38,16 @@ test('a server region refusal replaces the profile error and offers retry and si
   useStore.getState = () => state;
   const dependencies = {
     react,
-    'react-native': { View: 'View', Text: 'Text', Pressable: 'Pressable' },
+    'react-native': { Platform: { OS: 'ios' }, View: 'View', Text: 'Text', Pressable: 'Pressable' },
     'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0, bottom: 0 }) },
-    '../theme': { useTheme: () => ({ c: {} }) },
+    '../theme': { useTheme: () => ({ c: {} }), columnWidth: {} },
+    '../components/shell': { column: () => ({}) },
+    '../screens/BiometricLock': { BiometricLock: 'BiometricLock', useLockWhenAway() {} },
+    '../lib/kept': { keep() {}, kept: () => null, take: () => null },
+    './history': { restorePlace() {}, useBack() {}, useLinks() {} },
     '../components/ui': { Button: 'Button', BrandMark: 'BrandMark' },
     '../state/store': { useStore, errorMessage: error => error.message },
-    '../lib/session': { ensureAppSession: async () => {}, signOutUser: async () => { signedOut = true; } },
+    '../lib/session': { onProofSettled: () => () => {}, proofFor: () => 'none', openAuthLink: async () => null, ensureAppSession: async () => {}, NotSignedInError: Error, fetchAccountState: async () => ({ state: 'active', until: null }), signOutUser: async () => { signedOut = true; } },
     '../lib/supabase': { assertSupabaseConfigured() {}, supabase: { auth: {
       onAuthStateChange: () => ({ data: { sub: { unsubscribe() {} } } }),
     } } },
@@ -96,4 +100,7 @@ test('a server region refusal replaces the profile error and offers retry and si
   state.authUid = null;
   tree = render();
   assert.equal(tree.type, 'AuthLanding');
+  // Not known yet is not signed out.
+  state.restoring = true;
+  assert.equal(render().type, 'View');
 });

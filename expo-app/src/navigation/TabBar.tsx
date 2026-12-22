@@ -1,10 +1,11 @@
-import { Feather } from '@expo/vector-icons';
+import Feather from '@expo/vector-icons/Feather';
 import React from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { subscribeToMessages, totalUnreadCount } from '../lib/chat';
 import { useStore } from '../state/store';
-import { useTheme } from '../theme';
+import { column } from '../components/shell';
+import { columnWidth, useTheme } from '../theme';
 
 type IconName = React.ComponentProps<typeof Feather>['name'];
 // Every module the app can render. Which of these a given account actually
@@ -50,7 +51,6 @@ export function TabBar() {
   return (
     <View
       style={{
-        flexDirection: 'row',
         backgroundColor: c.nav,
         borderTopColor: c.line,
         borderTopWidth: 1,
@@ -58,6 +58,7 @@ export function TabBar() {
         paddingBottom: insets.bottom > 0 ? insets.bottom : 10,
       }}
     >
+      <View accessibilityRole="tablist" style={[column(columnWidth.list), { flexDirection: 'row' }]}>
       {visible.map((item) => {
         const active = tab === item.key;
         return (
@@ -66,13 +67,14 @@ export function TabBar() {
             onPress={() => setKey('tab', item.key)}
             accessibilityRole="tab"
             accessibilityState={{ selected: active }}
-            accessibilityLabel={item.label}
+            aria-selected={active}
+            accessibilityLabel={item.key === 'chat' && unread > 0 ? `${item.label}, ${unread} unread` : item.label}
             style={{ flex: 1, minHeight: 48, alignItems: 'center', justifyContent: 'center', gap: 4 }}
           >
             <View>
               <Feather name={item.icon} size={23} color={active ? c.accent : c.txt3} />
               {item.key === 'chat' && unread > 0 && (
-                <View style={{ position: 'absolute', top: -4, right: -10, minWidth: 18, height: 18, borderRadius: 9, backgroundColor: c.accent, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 4 }}>
+                <View style={{ position: 'absolute', top: -4, right: -10, minWidth: 18, height: 18, borderRadius: 9, backgroundColor: c.volt, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 4 }}>
                   <Text style={{ fontSize: 10, fontWeight: '700', color: c.ink }}>{unread > 99 ? '99+' : unread}</Text>
                 </View>
               )}
@@ -81,6 +83,7 @@ export function TabBar() {
           </Pressable>
         );
       })}
+      </View>
     </View>
   );
 }

@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { MaterialCommunityIcons } from '@expo/vector-icons';
 import {
   Avatar, Button, Card, Chip, CoverPhoto, Field, Icon, MicroBadge, Note, PhotoScrim, pillBlur, Row, SectionHeading, Segmented,
   SnapCarousel, Stars, StatusLine,
 } from '../components/ui';
 import { AdCarousel } from '../components/AdCard';
-import { distanceKmBetween, formatDistanceKm, GeoPoint, getDevicePoint, parseGeoPoint } from '../lib/geo';
+import { GeoPoint, getDevicePoint, refreshDevicePoint } from '../lib/geo';
+import { discoverEntries, distanceLabel as labelFor, loadRadius, matchesSport, saveRadius } from '../lib/discover';
+import { fetchPeopleOnMap } from '../lib/queries';
 import { track } from '../lib/analytics';
 import { Person, firstName, initials } from '../state/models';
 import * as D from '../state/sampleData';
@@ -14,28 +15,13 @@ import { useSports } from '../components/useSports';
 import { SportSearch } from '../components/SportSearch';
 import { useStore } from '../state/store';
 import { alpha, dark, fonts, useTheme } from '../theme';
+import { RadiusSlider } from './AuthLanding';
 
-
-type GeoPerson = Person & { coordinates?: GeoPoint | null };
-type DiscoverEntry = { person: Person; index: number; distanceKm: number | null; distanceLabel: string | null };
-
-function personCoordinates(p: Person) {
-  return parseGeoPoint((p as GeoPerson).coordinates ?? p);
-}
-
-function personDistanceKm(p: Person, devicePoint: GeoPoint | null | undefined) {
-  return distanceKmBetween(devicePoint ?? null, personCoordinates(p));
-}
 
 function personMetaLabel(p: Person, distanceLabel?: string | null) {
   const parts = p.isCoach ? [p.sport] : [p.sport, p.goal ?? ''];
   if (distanceLabel) parts.push(distanceLabel);
   return parts.filter(Boolean).join(' - ');
-}
-
-function matchesSport(p: Person, sport: string) {
-  if (sport === 'All') return true;
-  return p.sport.toLowerCase().includes(sport.toLowerCase());
 }
 
 export function DiscoverScreen({ loadError, onRetry }: { loadError?: string | null; onRetry?: () => void }) {
@@ -67,75 +53,61 @@ export function DiscoverScreen({ loadError, onRetry }: { loadError?: string | nu
   };
 
   const base = s.people(isCoaches ? 'coaches' : 'partners').filter((p) => matchesSport(p, s.sport) && (!q || `${p.name} ${p.sport} ${p.tags.join(' ')}`.toLowerCase().includes(q)));
-  const hasCoordinatePeople = base.some((p) => personCoordinates(p));
 
+  // Where people are comes from the map's own list, already rounded by the
+  // server for anyone who chose "area". Nobody else has a distance.
+  const [points, setPoints] = useState<Map<string, GeoPoint>>(new Map());
   useEffect(() => {
-    if (!hasCoordinatePeople) {
-      setDevicePoint(null);
-      return;
-    }
-
     let active = true;
-    getDevicePoint().then((point) => {
-      if (active) setDevicePoint(point);
-    });
-    return () => {
-      active = false;
-    };
-  }, [hasCoordinatePeople]);
-
-  const entries: DiscoverEntry[] = base
-    .map((person, index) => {
-      const distanceKm = personDistanceKm(person, devicePoint);
-      return { person, index, distanceKm, distanceLabel: formatDistanceKm(distanceKm) };
-    })
-    .filter((entry) => entry.distanceKm === null || entry.distanceKm <= s.searchRadius);
-  const canSortByDistance = entries.some((entry) => entry.distanceKm !== null);
-  const distanceCapabilityKnown = !hasCoordinatePeople || devicePoint !== undefined;
+    fetchPeopleOnMap()
+      .then((rows) => { if (active) setPoints(new Map(rows.map((row) => [row.id, { latitude: row.latitude, longitude: row.longitude }]))); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [s.authUid]);
+  const anyPoint = base.some((p) => points.has(p.id));
 
   useEffect(() => {
-    if (s.sortBy === 'distance' && distanceCapabilityKnown && !canSortByDistance) setStoreValue('sortBy', 'rating');
-  }, [canSortByDistance, distanceCapabilityKnown, s.sortBy, setStoreValue]);
+    if (!anyPoint) return;
+    let active = true;
+    getDevicePoint().then((point) => { if (active) setDevicePoint(point); });
+    return () => { active = false; };
+  }, [anyPoint]);
+  const useMyLocation = () => { void refreshDevicePoint().then(setDevicePoint); };
 
-  const sortOffered = isCoaches
-    ? ['rating', 'price', ...(canSortByDistance ? ['distance'] : [])]
-    : [...(canSortByDistance ? ['distance'] : [])];
+  // The radius is kept on this device, so it is the same after a restart.
+  const [radiusOpen, setRadiusOpen] = useState(false);
+  useEffect(() => {
+    void loadRadius().then((km) => { if (km) setStoreValue('searchRadius', km); });
+  }, [setStoreValue]);
+  const setRadius = (km: number) => {
+    setStoreValue('searchRadius', km);
+    saveRadius(km);
+  };
+
+  const viewer = devicePoint ?? null;
+  // Distance is offered once anyone listed shares where they are.
+  const sortOffered = [...(isCoaches ? ['rating', 'price'] : []), ...(anyPoint ? ['distance'] : [])];
   useEffect(() => {
     // Rating and Price disappear in Partners mode, but the stored key did not,
     // so the list stayed sorted by a chip that was no longer on screen.
-    if (sortOffered.length > 0 && !sortOffered.includes(s.sortBy)) {
-      setStoreValue('sortBy', sortOffered[0]);
-    }
+    if (sortOffered.length > 0 && !sortOffered.includes(s.sortBy)) setStoreValue('sortBy', sortOffered[0]);
   }, [sortOffered.join(','), s.sortBy, setStoreValue]);
+  const { shown: entries, hidden } = discoverEntries(base, points, viewer, s.searchRadius, s.sortBy);
+  // Distance asked for, but this phone has not given a position.
+  const needsLocation = s.sortBy === 'distance' && !viewer && anyPoint && devicePoint !== undefined;
 
-  const activeSortBy = s.sortBy === 'distance' && !canSortByDistance ? null : s.sortBy;
   // Boosting buys the carousel, not a place out of the list: a boosted coach
-  // or partner is still where the chosen sort puts them below, so sorting by
-  // price still shows every coach in price order.
+  // or partner is still where the chosen sort puts them below.
   const featured = entries.filter((entry) => entry.person.boosted);
-  const rest = entries
-    .slice()
-    .sort((a, b) => {
-      if (activeSortBy === 'price') return (a.person.price ?? 0) - (b.person.price ?? 0);
-      if (activeSortBy === 'distance') {
-        if (a.distanceKm !== null && b.distanceKm !== null) return a.distanceKm - b.distanceKm;
-        if (a.distanceKm !== null) return -1;
-        if (b.distanceKm !== null) return 1;
-        return a.index - b.index;
-      }
-      if (activeSortBy === 'rating') return b.person.rating - a.person.rating;
-      return a.index - b.index;
-    });
   const sortOptions = [
-    ...(isCoaches ? [{ key: 'rating', label: 'Rating' }] : []),
-    ...(isCoaches ? [{ key: 'price', label: 'Price' }] : []),
-    ...(canSortByDistance ? [{ key: 'distance', label: 'Distance' }] : []),
+    ...(isCoaches ? [{ key: 'rating', label: 'Rating' }, { key: 'price', label: 'Price' }] : []),
+    ...(anyPoint ? [{ key: 'distance', label: 'Distance' }] : []),
   ];
   const peopleLabel = isCoaches ? 'coaches' : 'training partners';
   const emptyMessage = !s.loaded.people
-    ? `Loading ${peopleLabel}...`
-    : base.length > 0 && entries.length === 0 ? `No ${peopleLabel} within ${s.searchRadius} km.`
-    : q ? `No ${peopleLabel} match your search.`
+    ? `Loading ${peopleLabel}…`
+    : base.length > 0 && entries.length === 0 ? `Nobody within ${s.searchRadius} km.`
+    : q ? `No ${peopleLabel} match "${query.trim()}".`
       : s.sport === 'All' ? `No ${peopleLabel} listed yet.` : `No ${peopleLabel} listed for ${s.sport} yet.`;
 
   return (
@@ -159,18 +131,9 @@ export function DiscoverScreen({ loadError, onRetry }: { loadError?: string | nu
       </Row>
 
       <Row style={{ marginTop: 28, marginBottom: 12, justifyContent: 'space-between' }} gap={12}>
-        <Pressable onPress={() => s.set('sportMenu', !s.sportMenu)} accessibilityRole="button" accessibilityLabel={`Chosen sport: ${s.sport}. Choose a sport`} style={{ minHeight: 44, justifyContent: 'center', flex: 1 }}>
-          <Text style={[t.caption, { color: c.txt2, marginBottom: 5 }]}>Chosen Sport</Text>
-          <Row gap={5}>
-            {s.sport === 'All' ? <>
-              <MaterialCommunityIcons name="basketball" size={16} color={c.accent} />
-              <MaterialCommunityIcons name="tennis" size={16} color={c.accent} />
-              <MaterialCommunityIcons name="boxing-glove" size={16} color={c.accent} />
-            </> : <Text style={[t.labelSm, { color: c.accent }]} numberOfLines={1}>{s.sport}</Text>}
-          </Row>
-        </Pressable>
+        <Text style={[t.caption, { color: c.txt2, flex: 1 }]}>Sport or hobby</Text>
         <View style={{ width: 150 }}>
-          <Segmented options={[{ key: 'coaches', label: 'coaches' }, { key: 'partners', label: 'Partners' }]}
+          <Segmented options={[{ key: 'coaches', label: 'Coaches' }, { key: 'partners', label: 'Partners' }]}
             selected={s.mode} onSelect={(key) => {
               if (key !== s.mode) track('discover_filter_changed', { filter: 'mode', mode: key });
               s.set('mode', key);
@@ -178,7 +141,7 @@ export function DiscoverScreen({ loadError, onRetry }: { loadError?: string | nu
         </View>
       </Row>
 
-      <Pressable onPress={() => s.set('sportMenu', !s.sportMenu)} accessibilityRole="button" accessibilityLabel="Choose sport or hobby" accessibilityState={{ expanded: s.sportMenu }}
+      <Pressable onPress={() => s.set('sportMenu', !s.sportMenu)} accessibilityRole="button" accessibilityLabel={`Sport or hobby: ${s.sport === 'All' ? 'all' : s.sport}`} accessibilityState={{ expanded: s.sportMenu }} aria-expanded={s.sportMenu}
         // Gutter and height match the Field directly below, so the two stacked
         // controls start their text on the same line.
         style={{ flexDirection: 'row', alignItems: 'center', minHeight: 48, backgroundColor: c.surface, borderColor: c.line, borderWidth: 1, borderRadius: 999, paddingHorizontal: 14 }}>
@@ -220,7 +183,7 @@ export function DiscoverScreen({ loadError, onRetry }: { loadError?: string | nu
         </Card>
       )}
       <View style={{ marginTop: 10 }}>
-        <Field value={query} onChange={setQuery} placeholder="Search Coach, Mentor" icon="search" />
+        <Field value={query} onChange={setQuery} placeholder="Search people" icon="search" />
       </View>
 
       {/* Partners mode leads with the paid cards, as the design has it. Only
@@ -231,40 +194,67 @@ export function DiscoverScreen({ loadError, onRetry }: { loadError?: string | nu
       {featured.length > 0 && <View key={`featured-${s.mode}`}>
         <SectionHeading style={{ marginTop: 26, marginBottom: 11 }}>Featured {isCoaches ? 'coaches' : 'partners'}</SectionHeading>
         <SnapCarousel items={featured} keyOf={({ person }) => person.id} glow={14}
-          renderItem={({ person, distanceLabel }, width) => (
-            <FeaturedPersonCard p={person} width={width} distanceLabel={distanceLabel} onPress={() => s.openPerson(person.id)} />
+          renderItem={({ person, distanceKm }, width) => (
+            <FeaturedPersonCard p={person} width={width} distanceLabel={labelFor(distanceKm)} onPress={() => s.openPerson(person.id, !isCoaches)} />
           )} />
       </View>}
 
-      <Row style={{ marginTop: 26, marginBottom: 11, justifyContent: 'space-between', flexWrap: 'wrap' }}>
-        <SectionHeading>All {isCoaches ? 'coaches' : 'partners'}</SectionHeading>
-        {entries.length > 1 && <Row gap={4}>
+      <Row style={{ marginTop: 26, marginBottom: 11, justifyContent: 'space-between', flexWrap: 'wrap' }} gap={8}>
+        <SectionHeading>{s.loaded.people ? `${entries.length} ${entries.length === 1 ? (isCoaches ? 'coach' : 'partner') : (isCoaches ? 'coaches' : 'partners')}` : `All ${isCoaches ? 'coaches' : 'partners'}`}</SectionHeading>
+        {base.length > 0 && <Row gap={4} style={{ flexWrap: 'wrap' }}>
           {sortOptions.map(({ key, label }) => (
             <Chip key={key} label={label} active={s.sortBy === key} onPress={() => {
               if (key !== s.sortBy) track('discover_sort_changed', { sort: key });
               setStoreValue('sortBy', key);
             }} />
           ))}
+          {/* The radius only ever acts on distances it knows, so it is only
+              offered once this phone has a position. */}
+          {viewer && <Chip label={`Within ${s.searchRadius} km`} active={radiusOpen} onPress={() => setRadiusOpen(!radiusOpen)} />}
         </Row>}
       </Row>
+      {viewer && radiusOpen && (
+        <View style={{ marginBottom: 12 }}>
+          <RadiusSlider value={s.searchRadius} onChange={setRadius} />
+        </View>
+      )}
+      {needsLocation && base.length > 0 && (
+        <View style={{ gap: 10, marginBottom: 12, alignItems: 'flex-start' }}>
+          <StatusLine>Turn on location for BOOK'D to sort by distance. Only people who share their area have one.</StatusLine>
+          <Button label="Use my location" icon="map-pin" onPress={useMyLocation} />
+        </View>
+      )}
       {loadError ? <View accessibilityRole="alert">
         <StatusLine>{loadError}</StatusLine>
         {retry && <Button label="Try again" icon="refresh-cw" tone="danger" onPress={retry} style={{ marginTop: 12 }} />}
       </View> : entries.length === 0 && (
         <View style={{ gap: 12, alignItems: 'flex-start' }}>
           <StatusLine>{emptyMessage}</StatusLine>
-          {/* Only reachable from onboarding before this, so a radius that
-              excluded everybody was permanent. */}
-          {s.loaded.people && base.length > 0 && s.searchRadius < 100 && (
-            <Button label="Search wider" icon="maximize-2"
-              accessibilityLabel={`Widen the search to ${Math.min(s.searchRadius * 2, 100)} km`}
-              onPress={() => setStoreValue('searchRadius', Math.min(s.searchRadius * 2, 100))} />
+          {/* One way forward from each empty list. */}
+          {s.loaded.people && q ? (
+            <Button label="Clear search" icon="x" onPress={() => setQuery('')} />
+          ) : s.loaded.people && s.sport !== 'All' ? (
+            <Button label="Show all sports and hobbies" icon="list" onPress={() => chooseSport('All')} />
+          ) : s.loaded.people && base.length === 0 && (
+            <Button label={isCoaches ? 'See training partners' : 'See coaches'} icon="users"
+              onPress={() => s.set('mode', isCoaches ? 'partners' : 'coaches')} />
           )}
         </View>
       )}
       <View style={{ gap: 12 }}>
-        {rest.map(({ person, distanceLabel }) => <PersonCard key={person.id} p={person} distanceLabel={distanceLabel} onPress={() => s.openPerson(person.id)} />)}
+        {entries.map(({ person, distanceKm }) => <PersonCard key={person.id} p={person} distanceLabel={labelFor(distanceKm)} onPress={() => s.openPerson(person.id, !isCoaches)} />)}
       </View>
+      {/* Never hidden in silence: the radius says who it left out. */}
+      {hidden > 0 && (
+        <View style={{ gap: 10, marginTop: 14, alignItems: 'flex-start' }}>
+          <StatusLine>{`${hidden} more ${hidden === 1 ? 'is' : 'are'} further than ${s.searchRadius} km.`}</StatusLine>
+          {s.searchRadius < 100 && (
+            <Button label="Search wider" icon="maximize-2"
+              accessibilityLabel={`Widen the search to ${Math.min(s.searchRadius * 2, 100)} km`}
+              onPress={() => setRadius(Math.min(s.searchRadius * 2, 100))} />
+          )}
+        </View>
+      )}
     </ScrollView>
   );
 }

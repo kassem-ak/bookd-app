@@ -1,9 +1,11 @@
-import { Feather, FontAwesome } from '@expo/vector-icons';
+// By path: the package index brings every icon font along, and the web build
+// ships each one it finds.
+import Feather from '@expo/vector-icons/Feather';
+import FontAwesome from '@expo/vector-icons/FontAwesome';
 import React, { ReactNode } from 'react';
 import {
   AccessibilityInfo,
   Animated,
-  Easing,
   Modal,
   Platform,
   Pressable,
@@ -20,7 +22,12 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Circle, Defs, LinearGradient, Path, Rect, Stop } from 'react-native-svg';
-import { alpha, avatarSize, radii, useTheme } from '../theme';
+import { useBackCloses } from '../navigation/back';
+import { alpha, avatarSize, motion, radii, useTheme } from '../theme';
+import { ErrorBanner } from './ErrorBanner';
+import { OUT, SlideUp, useReduceMotion } from './shell';
+
+export { useReduceMotion } from './shell';
 
 export type IconName = React.ComponentProps<typeof Feather>['name'];
 
@@ -57,6 +64,10 @@ export function BrandMark({ size = 44, color }: { size?: number; color?: string 
   );
 }
 
+/** A tap shows at once, before whatever it asked for has answered. */
+const PRESSED: ViewStyle = { opacity: 0.85 };
+const PRESSED_BUTTON: ViewStyle = { opacity: 0.85, transform: [{ scale: 0.98 }] };
+
 // ---- Card ----
 export function Card({
   children,
@@ -88,7 +99,8 @@ export function Card({
   if (onPress)
     return (
       <Pressable onPress={onPress} accessibilityRole="button"
-        accessibilityLabel={accessibilityLabel} style={[box, style]}>
+        accessibilityLabel={accessibilityLabel}
+        style={({ pressed }) => [box, style, pressed && PRESSED]}>
         {children}
       </Pressable>
     );
@@ -161,8 +173,11 @@ export function Button({
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel ?? label}
       accessibilityState={{ disabled: !live, busy }}
+      aria-disabled={!live}
+      aria-busy={busy}
+      // Not `disabled`: that hands the tap to the card underneath, which opens.
       onPress={live ? onPress : undefined}
-      style={[{
+      style={({ pressed }) => [{
         height: box,
         minHeight: box,
         borderRadius: radii.button,
@@ -176,7 +191,7 @@ export function Button({
         gap: 8,
         alignSelf: stretch ? 'stretch' : 'flex-start',
         opacity: busy ? 0.7 : 1,
-      }, style]}
+      }, style, pressed && live && PRESSED_BUTTON]}
     >
       {icon && <Icon name={icon} size={primary ? 18 : 16} color={fg} />}
       {/* Android clips shrink-to-fit Text with custom fonts; stretch instead. */}
@@ -254,8 +269,9 @@ export function IconButton({
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
       accessibilityState={{ disabled: !enabled }}
+      aria-disabled={!enabled}
       onPress={enabled ? onPress : undefined}
-      style={[{
+      style={({ pressed }) => [{
         width: size,
         height: size,
         borderRadius: radii.button,
@@ -265,7 +281,7 @@ export function IconButton({
         alignItems: 'center',
         justifyContent: 'center',
         opacity: enabled ? 1 : 0.5,
-      }, style]}
+      }, style, pressed && enabled && PRESSED_BUTTON]}
     >
       <Icon name={icon} size={18} color={fg} />
     </Pressable>
@@ -334,9 +350,10 @@ export function ConfirmSheet({
   body,
   confirmLabel,
   confirmIcon = 'trash-2',
-  cancelLabel = 'Keep it',
+  cancelLabel = 'Go back',
   busy = false,
   busyLabel = 'Working…',
+  error = null,
   onConfirm,
   onCancel,
 }: {
@@ -348,6 +365,8 @@ export function ConfirmSheet({
   cancelLabel?: string;
   busy?: boolean;
   busyLabel?: string;
+  /** A failure from the confirm, shown here: the screen behind is covered. */
+  error?: string | null;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -355,16 +374,18 @@ export function ConfirmSheet({
   return (
     <FormSheet visible={visible} title={title} onClose={onCancel}
       footer={(
-        <Row gap={10}>
-          {/* Keeping is the safe option, so it is the one under the thumb
-              first and the one that is not tinted red. */}
-          <Button label={cancelLabel} icon="x" style={{ flex: 1 }} onPress={onCancel} />
-          <Button label={confirmLabel} icon={confirmIcon} tone="danger" style={{ flex: 1 }}
+        // One above the other: side by side, "Cancel the package" was cut off
+        // on a narrow phone. Keeping is the safe option, so it is the one
+        // nearest the thumb and the one that is not tinted red.
+        <View style={{ gap: 10 }}>
+          <Button label={confirmLabel} icon={confirmIcon} tone="danger" full
             busy={busy} busyLabel={busyLabel} enabled={!busy}
             onPress={onConfirm} />
-        </Row>
+          <Button label={cancelLabel} icon="x" full onPress={onCancel} />
+        </View>
       )}>
       <Text style={[t.bodySm, { color: c.txt2 }]}>{body}</Text>
+      {error ? <Text accessibilityRole="alert" style={[t.bodySm, { color: c.danger }]}>{error}</Text> : null}
     </FormSheet>
   );
 }
@@ -412,7 +433,8 @@ export function Avatar({
   const [failedUrl, setFailedUrl] = React.useState<string | null>(null);
   // Not a literal: this used to be the dark palette's text colour frozen in
   // place, so initials on a light tile were invisible.
-  const ink = fg ?? c.txt;
+  // A tint of its own -- a community's, a shop's -- is dark in both themes.
+  const ink = fg ?? (bg?.startsWith('#') ? '#F2F3F5' : c.txt);
   return (
     <View
       style={{
@@ -432,33 +454,61 @@ export function Avatar({
   );
 }
 
+/** A value that glides to where it should be. The first one is simply set:
+ *  nothing has changed yet when a screen opens. */
+function useGlide(to: number, ready = true) {
+  const reduce = useReduceMotion();
+  const x = React.useRef(new Animated.Value(to)).current;
+  const placed = React.useRef(false);
+  React.useEffect(() => {
+    if (!ready) return;
+    if (!placed.current || reduce) { placed.current = true; x.setValue(to); return; }
+    const run = Animated.timing(x, { toValue: to, duration: motion.toggle, easing: OUT, useNativeDriver: true });
+    run.start();
+    return () => run.stop();
+  }, [to, ready, reduce, x]);
+  return x;
+}
+
 // ---- Toggle (46x26 track, 20 knob) ----
-export function Toggle({ value, onChange }: { value: boolean; onChange: (v: boolean) => void }) {
+export function Toggle({ value, onChange, accessibilityLabel }: {
+  value: boolean;
+  onChange: (v: boolean) => void;
+  /** What is being switched. A switch read out on its own says only "on". */
+  accessibilityLabel?: string;
+}) {
   const { c } = useTheme();
+  const x = useGlide(value ? 23 : 3);
   return (
+    // The target is 44 high around a 26 track: react-native-web ignores hitSlop.
     <Pressable
       onPress={() => onChange(!value)}
       accessibilityRole="switch"
+      accessibilityLabel={accessibilityLabel}
       accessibilityState={{ checked: value }}
-      hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-      style={{
-        width: 46,
-        height: 26,
-        borderRadius: 999,
-        // was hardcoded dark-theme values; broke in light theme
-        backgroundColor: value ? c.volt : c.mono,
-        justifyContent: 'center',
-      }}
+      aria-checked={value}
+      style={{ minWidth: 46, minHeight: 44, justifyContent: 'center' }}
     >
       <View
         style={{
-          width: 20,
-          height: 20,
-          borderRadius: 10,
-          backgroundColor: c.nav,
-          marginLeft: value ? 23 : 3,
+          width: 46,
+          height: 26,
+          borderRadius: 999,
+          // was hardcoded dark-theme values; broke in light theme
+          backgroundColor: value ? c.volt : c.mono,
+          justifyContent: 'center',
         }}
-      />
+      >
+        <Animated.View
+          style={{
+            width: 20,
+            height: 20,
+            borderRadius: 10,
+            backgroundColor: c.nav,
+            transform: [{ translateX: x }],
+          }}
+        />
+      </View>
     </Pressable>
   );
 }
@@ -486,8 +536,20 @@ export function Segmented({
 }) {
   const { c, t } = useTheme();
   const inner = radius >= radii.pill ? radii.pill : Math.max(radius - 4, 0);
+  // Border and padding are 5 on each side; the segments share the rest.
+  const [segment, setSegment] = React.useState(0);
+  const at = options.findIndex((o) => o.key === selected);
+  const x = useGlide(Math.max(at, 0) * segment, segment > 0);
   return (
-    <View style={{ flexDirection: 'row', backgroundColor: c.surface, borderColor: c.line, borderWidth: 1, borderRadius: radius, padding: 4 }}>
+    <View accessibilityRole="tablist"
+      onLayout={(e) => setSegment((e.nativeEvent.layout.width - 10) / options.length)}
+      style={{ flexDirection: 'row', backgroundColor: c.surface, borderColor: c.line, borderWidth: 1, borderRadius: radius, padding: 4 }}>
+      {segment > 0 && at >= 0 && (
+        <Animated.View pointerEvents="none" style={{
+          position: 'absolute', top: 4, bottom: 4, left: 4, width: segment,
+          borderRadius: inner, backgroundColor: c.volt, transform: [{ translateX: x }],
+        }} />
+      )}
       {options.map((o) => {
         const active = o.key === selected;
         return (
@@ -499,7 +561,9 @@ export function Segmented({
             accessibilityRole="tab"
             accessibilityLabel={o.label}
             accessibilityState={{ selected: active }}
-            style={{ flex: 1, alignItems: 'center', justifyContent: 'center', minHeight: 44, paddingVertical: pad, borderRadius: inner, backgroundColor: active ? c.volt : 'transparent' }}
+            aria-selected={active}
+            // Until the row is measured the segment carries the fill itself.
+            style={{ flex: 1, alignItems: 'center', justifyContent: 'center', minHeight: 44, paddingVertical: pad, borderRadius: inner, backgroundColor: active && !segment ? c.volt : 'transparent' }}
           >
             <Text numberOfLines={1} style={[t.label, { fontSize, color: active ? c.ink : c.txt2, alignSelf: 'stretch', textAlign: 'center' }]}>{o.label}</Text>
           </Pressable>
@@ -522,64 +586,74 @@ export function Segmented({
 // The backdrop dismisses. That is what every sheet does, and a form whose only
 // exit is a button people cannot find is worse than one they leave by accident
 // -- nothing here is written until the action in `footer` is pressed.
-export function FormSheet({
-  visible,
-  title,
-  subtitle,
-  onClose,
-  footer,
-  children,
-}: {
+//
+// It slides down again when it closes, showing what it held while it was open:
+// callers clear their state in the same breath, which would empty it mid-way.
+export function FormSheet(props: {
   visible: boolean;
   title: string;
   subtitle?: string;
   onClose: () => void;
+  /** Once it is off the screen. The moment to open something else: iOS refuses
+   *  to present a second sheet while the first is still there. */
+  onClosed?: () => void;
   footer?: ReactNode;
   children: ReactNode;
 }) {
+  const { visible, onClosed } = props;
+  const [mounted, setMounted] = React.useState(visible);
+  if (visible && !mounted) setMounted(true);
+  const held = React.useRef(props);
+  if (visible) held.current = props;
+  useBackCloses(visible, props.onClose);
+  return (
+    <Modal visible={mounted} transparent animationType="none" onRequestClose={props.onClose}
+      onDismiss={Platform.OS === 'ios' ? onClosed : undefined}>
+      <SlideUp open={visible} onClose={props.onClose}
+        onClosed={() => { setMounted(false); if (Platform.OS !== 'ios') onClosed?.(); }}
+        label={held.current.title} style={{ maxHeight: '88%' }}>
+        <FormSheetBody {...held.current} />
+      </SlideUp>
+      {/* The app's own banner is under this layer, where nobody would see it. */}
+      <ErrorBanner />
+    </Modal>
+  );
+}
+
+function FormSheetBody({ title, subtitle, onClose, footer, children }: React.ComponentProps<typeof FormSheet>) {
   const { c, t } = useTheme();
   const insets = useSafeAreaInsets();
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <Pressable accessibilityRole="button" accessibilityLabel={`Close ${title}`}
-        onPress={onClose} style={{ flex: 1, backgroundColor: c.scrim }} />
-      <View
-        accessibilityViewIsModal
-        style={{
-          position: 'absolute', left: 0, right: 0, bottom: 0, maxHeight: '88%',
-          backgroundColor: c.bg, borderTopLeftRadius: 24, borderTopRightRadius: 24,
-          borderTopWidth: 1, borderColor: c.line, overflow: 'hidden',
-        }}
-      >
-        <View style={{ padding: 18, paddingBottom: 12, borderBottomWidth: 1, borderBottomColor: c.line2 }}>
-          <Row style={{ alignItems: 'center', justifyContent: 'space-between' }}>
-            <Text style={[t.overlayTitle, { fontSize: 20, color: c.txt, flex: 1 }]}>{title}</Text>
-            <Pressable accessibilityRole="button" accessibilityLabel="Close"
-              onPress={onClose}
-              style={{ minHeight: 44, minWidth: 44, alignItems: 'flex-end', justifyContent: 'center' }}>
-              <Icon name="x" size={20} color={c.txt3} />
-            </Pressable>
-          </Row>
-          {subtitle ? (
-            <Text style={[t.bodySm, { color: c.txt2, marginTop: 6 }]}>{subtitle}</Text>
-          ) : null}
-        </View>
-
-        <ScrollView
-          contentContainerStyle={{ padding: 18, gap: 14 }}
-          keyboardShouldPersistTaps="handled"
-        >
-          {children}
-        </ScrollView>
-
-        {footer ? (
-          <View style={{ padding: 16, paddingBottom: insets.bottom + 16,
-            backgroundColor: c.bg, borderTopWidth: 1, borderTopColor: c.line }}>
-            {footer}
-          </View>
+    <>
+      <View style={{ padding: 18, paddingBottom: 12, borderBottomWidth: 1, borderBottomColor: c.line2 }}>
+        <Row style={{ alignItems: 'center', justifyContent: 'space-between' }}>
+          <Text style={[t.overlayTitle, { fontSize: 20, color: c.txt, flex: 1 }]}>{title}</Text>
+          <Pressable accessibilityRole="button" accessibilityLabel="Close"
+            onPress={onClose}
+            style={{ minHeight: 44, minWidth: 44, alignItems: 'flex-end', justifyContent: 'center' }}>
+            <Icon name="x" size={20} color={c.txt3} />
+          </Pressable>
+        </Row>
+        {subtitle ? (
+          <Text style={[t.bodySm, { color: c.txt2, marginTop: 6 }]}>{subtitle}</Text>
         ) : null}
       </View>
-    </Modal>
+
+      <ScrollView
+        contentContainerStyle={{ padding: 18, paddingBottom: footer ? 18 : insets.bottom + 18, gap: 14 }}
+        keyboardShouldPersistTaps="handled"
+        automaticallyAdjustKeyboardInsets
+      >
+        {children}
+      </ScrollView>
+
+      {footer ? (
+        <View style={{ padding: 16, paddingBottom: insets.bottom + 16,
+          backgroundColor: c.bg, borderTopWidth: 1, borderTopColor: c.line }}>
+          {footer}
+        </View>
+      ) : null}
+    </>
   );
 }
 
@@ -602,7 +676,9 @@ export function Chip({ label, active, onPress, fill, accessibilityLabel }: {
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel ?? label}
       accessibilityState={{ selected: active }}
-      style={{
+      aria-pressed={active}
+      style={({ pressed }) => ({
+        opacity: pressed ? 0.85 : 1,
         flex: fill ? 1 : undefined,
         alignItems: fill ? 'center' : undefined,
         justifyContent: 'center',
@@ -616,7 +692,7 @@ export function Chip({ label, active, onPress, fill, accessibilityLabel }: {
         // the most.
         minHeight: 44,
         paddingVertical: 9,
-      }}
+      })}
     >
       <Text numberOfLines={1} style={[t.labelSm, { color: active ? c.ink : c.txt2, textAlign: fill ? 'center' : 'auto', alignSelf: fill ? 'stretch' : 'auto' }]}>{label}</Text>
     </Pressable>
@@ -636,6 +712,7 @@ export function Field({
   icon,
   radius = radii.input,
   label,
+  onSubmit,
 }: {
   value: string;
   onChange: (t: string) => void;
@@ -648,6 +725,7 @@ export function Field({
   icon?: IconName;
   radius?: number;
   label?: string; // accessible name; falls back to the placeholder
+  onSubmit?: () => void; // Enter on a keyboard, Go/Done on a phone
 }) {
   const { c, t } = useTheme();
   const [focused, setFocused] = React.useState(false);
@@ -666,6 +744,8 @@ export function Field({
         accessibilityLabel={label ?? placeholder}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
+        onSubmitEditing={onSubmit}
+        returnKeyType={onSubmit ? 'go' : undefined}
         autoCapitalize={secure || keyboardType === 'email-address' ? 'none' : 'sentences'}
         style={[t.body, { flex: 1, color: textColor ?? c.txt, textAlign: align, padding: 0 }]}
       />
@@ -765,25 +845,10 @@ export function CoverPhoto({ uri, focusY = 0.22, onError }: { uri: string; focus
   );
 }
 
-// ---- Reduce motion ----
-// Starts true: until the setting is known, nothing moves.
-export function useReduceMotion() {
-  const [reduce, setReduce] = React.useState(true);
-  React.useEffect(() => {
-    let active = true;
-    AccessibilityInfo.isReduceMotionEnabled()
-      .then((on) => { if (active) setReduce(on); })
-      .catch(() => { if (active) setReduce(false); });
-    const sub = AccessibilityInfo.addEventListener('reduceMotionChanged', setReduce);
-    return () => { active = false; sub.remove(); };
-  }, []);
-  return reduce;
-}
 
 // ---- Page dots ----
 // The current card is a volt pill, the others small grey dots. Decorative: the
 // cards themselves are what a screen reader walks through.
-const DOT_EASE = Easing.bezier(0.23, 1, 0.32, 1);
 
 function PageDot({ active, reduceMotion }: { active: boolean; reduceMotion: boolean }) {
   const { c } = useTheme();
@@ -792,7 +857,7 @@ function PageDot({ active, reduceMotion }: { active: boolean; reduceMotion: bool
     Animated.timing(on, {
       toValue: active ? 1 : 0,
       duration: reduceMotion ? 0 : 200,
-      easing: DOT_EASE,
+      easing: OUT,
       // Width is a layout property, which the native driver cannot animate.
       useNativeDriver: false,
     }).start();
@@ -807,13 +872,18 @@ function PageDot({ active, reduceMotion }: { active: boolean; reduceMotion: bool
   );
 }
 
-export function PageDots({ count, index }: { count: number; index: number }) {
+export function PageDots({ count, index, onPick }: { count: number; index: number; onPick: (index: number) => void }) {
   const reduceMotion = useReduceMotion();
   if (count < 2) return null;
   return (
     <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
-      style={{ flexDirection: 'row', justifyContent: 'center', gap: 6, marginTop: 10 }}>
-      {Array.from({ length: count }, (_, k) => <PageDot key={k} active={k === index} reduceMotion={reduceMotion} />)}
+      aria-hidden style={{ flexDirection: 'row', justifyContent: 'center' }}>
+      {Array.from({ length: count }, (_, k) => (
+        // A mouse without a sideways wheel has no other way to the next card.
+        <Pressable key={k} onPress={() => onPick(k)} focusable={false} style={{ paddingHorizontal: 3, paddingTop: 10, paddingBottom: 8, marginBottom: -8 }}>
+          <PageDot active={k === index} reduceMotion={reduceMotion} />
+        </Pressable>
+      ))}
     </View>
   );
 }
@@ -853,6 +923,8 @@ export function SnapCarousel<T>({
 }) {
   const [rowWidth, setRowWidth] = React.useState(0);
   const [index, setIndex] = React.useState(0);
+  const reduceMotion = useReduceMotion();
+  const row = React.useRef<ScrollView>(null);
   const cardWidth = items.length > 1 ? rowWidth - peek : rowWidth;
   const step = cardWidth + gap;
   // A filter that shrinks the list must not leave the dots on a card that is
@@ -876,6 +948,7 @@ export function SnapCarousel<T>({
     <View onLayout={(e) => setRowWidth(e.nativeEvent.layout.width)}>
       {rowWidth > 0 && <>
         <ScrollView
+          ref={row}
           horizontal
           showsHorizontalScrollIndicator={false}
           snapToInterval={step}
@@ -892,7 +965,8 @@ export function SnapCarousel<T>({
         >
           {items.map((item) => <View key={keyOf(item)} style={[{ width: cardWidth }, WEB_SNAP_CARD]}>{renderItem(item, cardWidth)}</View>)}
         </ScrollView>
-        <PageDots count={items.length} index={shown} />
+        <PageDots count={items.length} index={shown}
+          onPick={(k) => row.current?.scrollTo({ x: k * step, animated: !reduceMotion })} />
       </>}
     </View>
   );

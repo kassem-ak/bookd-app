@@ -2,16 +2,10 @@ import { TextStyle } from 'react-native';
 
 // Font family names as exported by @expo-google-fonts (loaded in App.tsx).
 export const fonts = {
-  archivo500: 'Archivo_500Medium',
-  archivo600: 'Archivo_600SemiBold',
-  archivo700: 'Archivo_700Bold',
   archivo800: 'Archivo_800ExtraBold',
-  archivo900: 'Archivo_900Black',
   hanken400: 'HankenGrotesk_400Regular',
-  hanken500: 'HankenGrotesk_500Medium',
   hanken600: 'HankenGrotesk_600SemiBold',
   hanken700: 'HankenGrotesk_700Bold',
-  hanken800: 'HankenGrotesk_800ExtraBold',
 };
 
 // Named text styles matching the handoff typography spec.

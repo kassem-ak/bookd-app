@@ -4,9 +4,9 @@ import { Pressable, Text, TextInput, View } from 'react-native';
 import { ConfirmButton, ConfirmIconButton } from '../components/ItemMenu';
 import { OverlayHeader, OverlayScaffold } from '../components/Overlay';
 import {
-  Avatar, Button, Card, ErrorNote, Icon, MicroBadge, Note, Row, SectionHeading, VoltButton,
+  Avatar, Button, Card, ErrorNote, Icon, Note, Row, SectionHeading, VoltButton,
 } from '../components/ui';
-import { currentAppUserId, formatCents, formatExpiry } from '../lib/bookings';
+import { currentAppUserId, formatCents, formatExpiry, rateSession } from '../lib/bookings';
 import {
   addPromo, CoachPricing, fetchMyPricing, money, parseMoney, removePackage, removePromo,
   savePackage, SessionPackage, setSessionRate,
@@ -16,11 +16,13 @@ import {
   PackageProgress, progressSummary, suggestedRefundCents,
 } from '../lib/packages';
 import { RefundNegotiation } from '../components/RefundNegotiation';
+import { usePaymentConfig } from '../components/usePaymentConfig';
+import { paymentsOn } from '../lib/payments';
 import { ensureAppSession } from '../lib/session';
 import { supabase } from '../lib/supabase';
 import { initials } from '../state/models';
-import { SCHED_TIMES, useStore } from '../state/store';
-import { alpha, useTheme } from '../theme';
+import { errorMessage, useStore } from '../state/store';
+import { useTheme } from '../theme';
 
 // ---------------------------------------------------------------------------
 // Data access
@@ -33,19 +35,6 @@ import { alpha, useTheme } from '../theme';
 // no other screen consumes it.
 // ---------------------------------------------------------------------------
 
-// Exactly the live `appt_kind` / `appt_status` enums — never widen these.
-type ApptKind = 'new_booking' | 'change_request';
-type ApptStatus = 'pending' | 'approved' | 'declined';
-
-type ApptRequest = {
-  id: string;
-  kind: ApptKind;
-  requested: string | null;
-  note: string | null;
-  status: ApptStatus;
-  clientName: string;
-};
-
 type ClientPack = {
   id: string;
   clientName: string;
@@ -55,7 +44,7 @@ type ClientPack = {
   expiresOn: string | null;
 };
 
-type Trainee = { id: string; name: string; stars: number | null };
+type Trainee = { id: string; bookingId: string; name: string; stars: number | null };
 
 type CoachPackage = { id: string; sessions: number; priceCents: number };
 
@@ -69,53 +58,6 @@ function firstRelated<T>(value: T | T[] | null | undefined): T | undefined {
 
 function personName(value: { name?: string | null } | { name?: string | null }[] | null | undefined) {
   return firstRelated(value)?.name ?? 'Deleted account';
-}
-
-const APPT_KIND_LABEL: Record<ApptKind, string> = {
-  new_booking: 'New booking',
-  change_request: 'Change request',
-};
-
-const APPT_STATUS_LABEL: Record<ApptStatus, string> = {
-  pending: 'Pending',
-  approved: 'Approved',
-  declined: 'Declined',
-};
-
-async function fetchApptRequests(): Promise<ApptRequest[]> {
-  const coachId = await currentAppUserId();
-  const { data, error } = await supabase
-    .from('appointment_requests')
-    .select('id, kind, requested, note, status, created_at, client:users!appointment_requests_client_id_fkey(name)')
-    .eq('coach_id', coachId)
-    .order('created_at', { ascending: false })
-    .limit(100);
-  if (error) throw error;
-  return ((data ?? []) as any[]).map((row) => ({
-    id: row.id,
-    kind: row.kind,
-    requested: row.requested,
-    note: row.note,
-    status: row.status,
-    clientName: personName(row.client),
-  }));
-}
-
-/**
- * `grant update (status)` plus policy `appt_coach_decide` is the entire write
- * surface a coach has here: status only, own rows only. Nothing else about the
- * request — or about the client's booking — moves as a result.
- */
-async function decideApptRequest(id: string, status: Exclude<ApptStatus, 'pending'>): Promise<ApptStatus> {
-  await ensureAppSession();
-  const { data, error } = await supabase
-    .from('appointment_requests')
-    .update({ status })
-    .eq('id', id)
-    .select('id, status')
-    .single();
-  if (error) throw error;
-  return (data as { status: ApptStatus }).status;
 }
 
 // Policy `bal_party` lets either side read the balance, so filtering on
@@ -138,59 +80,39 @@ async function fetchClientPacks(): Promise<ClientPack[]> {
 }
 
 /**
- * You may review only someone you actually trained, so the candidate list is
- * the distinct clients of this coach's completed bookings — not an arbitrary
- * user picker. Existing stars are read back so the UI shows the saved rating.
+ * You may rate only someone you actually trained, so the list is the distinct
+ * clients of this coach's completed sessions. The rating sits on the latest of
+ * them, through `rate_session`, the only way a rating is written.
  */
 async function fetchTrainees(): Promise<Trainee[]> {
   const coachId = await currentAppUserId();
   const { data, error } = await supabase
     .from('bookings')
-    .select('client_id, client:users!bookings_client_id_fkey(name)')
+    .select('id, client_id, client:users!bookings_client_id_fkey(name)')
     .eq('coach_id', coachId)
-    .eq('status', 'completed');
+    .eq('status', 'completed')
+    .order('scheduled_for', { ascending: false });
   if (error) throw error;
 
-  const byId = new Map<string, string>();
+  const latest = new Map<string, Trainee>();
   for (const row of (data ?? []) as any[]) {
-    if (row.client_id) byId.set(row.client_id, personName(row.client));
+    if (row.client_id && !latest.has(row.client_id)) {
+      latest.set(row.client_id, { id: row.client_id, bookingId: row.id, name: personName(row.client), stars: null });
+    }
   }
-  if (byId.size === 0) return [];
+  if (latest.size === 0) return [];
 
   const { data: mine, error: reviewError } = await supabase
     .from('reviews')
-    .select('subject_id, stars')
+    .select('booking_id, stars')
     .eq('author_id', coachId)
-    .in('subject_id', [...byId.keys()]);
+    .in('booking_id', [...latest.values()].map((trainee) => trainee.bookingId));
   if (reviewError) throw reviewError;
 
   const stars = new Map<string, number>();
-  for (const row of (mine ?? []) as { subject_id: string; stars: number }[]) stars.set(row.subject_id, row.stars);
-
-  return [...byId.entries()].map(([id, name]) => ({ id, name, stars: stars.get(id) ?? null }));
+  for (const row of (mine ?? []) as { booking_id: string; stars: number }[]) stars.set(row.booking_id, row.stars);
+  return [...latest.values()].map((trainee) => ({ ...trainee, stars: stars.get(trainee.bookingId) ?? null }));
 }
-
-/**
- * `reviews` is unique on (subject_id, author_id), so this replaces the coach's
- * previous rating. Public read access does not mean partner profiles show it.
- */
-async function rateTrainee(traineeId: string, stars: number): Promise<number> {
-  const coachId = await currentAppUserId();
-  const { data, error } = await supabase
-    .from('reviews')
-    .upsert({ subject_id: traineeId, author_id: coachId, stars }, { onConflict: 'subject_id,author_id' })
-    .select('subject_id, stars')
-    .single();
-  if (error) throw error;
-  return (data as { stars: number }).stars;
-}
-
-// `coach_availability` keys weekday 0=Mon..6=Sun; DAYS below is in that order
-// so the index is the weekday and no lookup table is needed.
-const DAYS = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'];
-const dayNames = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
-
-const byTime = (slots: string[]) => [...slots].sort((a, b) => SCHED_TIMES.indexOf(a) - SCHED_TIMES.indexOf(b));
 
 // ponytail: random suffix, uniqueness enforced by the (coach_id, code) index —
 // a collision surfaces as a save error, which is honest. Server-side generation
@@ -199,16 +121,17 @@ function promoSuffix() {
   return Math.random().toString(36).replace(/[^a-z0-9]/g, '').slice(0, 4).toUpperCase().padEnd(4, 'X');
 }
 
-const errorText = (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback);
+const errorText = (e: unknown, fallback: string) => (errorMessage(e) || fallback);
 
 // ---------------------------------------------------------------------------
-// Appointment requests
+// Clients: their packages and the ratings you give them
 // ---------------------------------------------------------------------------
 
+// The screen used to open on appointment requests, which nothing in the app
+// creates: bookings are confirmed at once. What it actually holds is clients.
 export function CoachRequestsOverlay() {
   const { c, t } = useTheme();
   const s = useStore();
-  const [requests, setRequests] = useState<ApptRequest[]>([]);
   const [packs, setPacks] = useState<ClientPack[]>([]);
   const [trainees, setTrainees] = useState<Trainee[]>([]);
   const [loading, setLoading] = useState(true);
@@ -220,19 +143,13 @@ export function CoachRequestsOverlay() {
     setLoading(true);
     setError(null);
     try {
-      const [reqs, balances, rateable] = await Promise.all([
-        fetchApptRequests(),
-        fetchClientPacks(),
-        fetchTrainees(),
-      ]);
-      setRequests(reqs);
+      const [balances, rateable] = await Promise.all([fetchClientPacks(), fetchTrainees()]);
       setPacks(balances);
       setTrainees(rateable);
     } catch (e) {
-      setRequests([]);
       setPacks([]);
       setTrainees([]);
-      setError(errorText(e, 'Could not load your requests.'));
+      setError(errorText(e, 'Could not load your clients.'));
     } finally {
       setLoading(false);
     }
@@ -244,26 +161,12 @@ export function CoachRequestsOverlay() {
     void load();
   }, [load]);
 
-  const decide = async (id: string, status: Exclude<ApptStatus, 'pending'>) => {
-    setBusyId(id);
-    setActionError(null);
-    try {
-      await decideApptRequest(id, status);
-      await load();
-    } catch (e) {
-      track('write_failed', { error_code: analyticsErrorCode(e) });
-      setActionError(errorText(e, 'Could not save that decision.'));
-    } finally {
-      setBusyId(null);
-    }
-  };
-
   const rate = async (trainee: Trainee, stars: number) => {
     setBusyId(trainee.id);
     setActionError(null);
     try {
-      const saved = await rateTrainee(trainee.id, stars);
-      setTrainees((list) => list.map((x) => (x.id === trainee.id ? { ...x, stars: saved } : x)));
+      await rateSession({ sessionId: trainee.bookingId, kind: 'coach', stars });
+      setTrainees((list) => list.map((x) => (x.id === trainee.id ? { ...x, stars } : x)));
     } catch (e) {
       track('write_failed', { error_code: analyticsErrorCode(e) });
       setActionError(errorText(e, 'Could not save that rating.'));
@@ -273,107 +176,16 @@ export function CoachRequestsOverlay() {
   };
 
   return (
-    <OverlayScaffold header={<OverlayHeader title="Appointment requests" onBack={s.closeOverlay} />}>
+    <OverlayScaffold header={<OverlayHeader title="Clients" onBack={s.closeOverlay} />}>
       <View style={{ paddingHorizontal: 18 }}>
-        {loading && <Note>Loading your requests…</Note>}
+        {loading && <Note>Loading your clients…</Note>}
         {!loading && error && <ErrorNote message={error} onRetry={load} />}
 
         {!loading && !error && (
           <>
             {actionError && <Text style={[t.bodySm, { color: c.danger, marginBottom: 10 }]}>{actionError}</Text>}
 
-            <View style={{ gap: 11 }}>
-              {requests.length === 0 ? (
-                <Note>No appointment requests right now.</Note>
-              ) : (
-                requests.map((a) => (
-                  <Card key={a.id} style={{ padding: 14 }}>
-                    <Row gap={11}>
-                      <Avatar initials={initials(a.clientName)} size={40} radius={12} fontSize={14} />
-                      <View style={{ flex: 1 }}>
-                        <Text style={[t.name, { color: c.txt }]}>{a.clientName}</Text>
-                        <Text style={[t.bodySm, { color: c.txt2, marginTop: 1 }]}>
-                          {a.requested ?? 'No time given'}
-                        </Text>
-                      </View>
-                      <MicroBadge label={APPT_KIND_LABEL[a.kind]} bg={alpha(c.amber, 0.14)} fg={c.amberText} />
-                    </Row>
-                    {a.note ? (
-                      <Text style={[t.caption, { color: c.txt3, marginTop: 10 }]}>{a.note}</Text>
-                    ) : null}
-                    <View style={{ marginTop: 12 }}>
-                      {a.status !== 'pending' ? (
-                        <View
-                          style={{
-                            borderRadius: 11,
-                            backgroundColor: c.surface2,
-                            paddingVertical: 10,
-                            alignItems: 'center',
-                          }}
-                        >
-                          <Text
-                            style={[
-                              t.labelSm,
-                              {
-                                fontFamily: t.microBadge.fontFamily,
-                                color: a.status === 'approved' ? c.accent : c.danger,
-                              },
-                            ]}
-                          >
-                            {APPT_STATUS_LABEL[a.status]}
-                          </Text>
-                        </View>
-                      ) : (
-                        <Row gap={8}>
-                          <Button
-                            label="Approve"
-                            icon="check"
-                            tone="primary"
-                            height={44}
-                            style={{ flex: 1 }}
-                            busy={busyId === a.id}
-                            busyLabel="Saving…"
-                            accessibilityLabel={`Approve the request from ${a.clientName}`}
-                            enabled={busyId !== a.id}
-                            onPress={() => decide(a.id, 'approved')}
-                          />
-                          {/* The client is notified either way, but only a
-                              refusal is the one they cannot undo from here. */}
-                          <ConfirmButton
-                            label="Decline"
-                            icon="x"
-                            style={{ flex: 1 }}
-                            accessibilityLabel={`Decline the request from ${a.clientName}`}
-                            confirm={{
-                              title: `Decline ${a.clientName}'s request?`,
-                              // NOT "the slot is released". decideApptRequest
-                              // writes `status` and nothing else -- the note
-                              // further down this screen says so, and the
-                              // grant is `update (status)` alone. Promising
-                              // the booking moves would be a lie the coach
-                              // acts on.
-                              body: 'It records your answer and they are told. Their booking is '
-                                + 'not changed by this — cancel it separately if that is what you mean.',
-                              confirmLabel: 'Decline it',
-                            }}
-                            enabled={busyId !== a.id}
-                            onPress={() => decide(a.id, 'declined')}
-                          />
-                        </Row>
-                      )}
-                    </View>
-                  </Card>
-                ))
-              )}
-            </View>
-            {/* A decision is a record on the request row. Nothing reschedules
-                or cancels the client's booking as a side effect, so say so. */}
-            <Text style={[t.bodySm, { color: c.txt3, marginTop: 12 }]}>
-              Approving or declining only records your answer on the request. It does not change the client's
-              booking. This screen cannot reschedule or cancel sessions.
-            </Text>
-
-            <SectionHeading style={{ marginTop: 22, marginBottom: 11 }}>Client packages</SectionHeading>
+            <SectionHeading style={{ marginBottom: 11 }}>Client packages</SectionHeading>
             <View style={{ gap: 10 }}>
               {packs.length === 0 ? (
                 <Note>No client has an active package with you yet.</Note>
@@ -476,6 +288,8 @@ function ClientPackCard({ pack }: { pack: ClientPack }) {
 export function CoachPackagesOverlay() {
   const { c, t } = useTheme();
   const s = useStore();
+  const payConfig = usePaymentConfig();
+  const promosOn = paymentsOn(payConfig, 'session') || paymentsOn(payConfig, 'package');
   const [pricing, setPricing] = useState<CoachPricing | null>(null);
   // What each client has left of a pack they bought. The same view the client
   // reads, from the other side -- so the two cannot show different numbers.
@@ -799,11 +613,12 @@ export function CoachPackagesOverlay() {
             )}
 
 
+            {/* A code is entered only at checkout, and there is no checkout
+                while payments are off: a code made then has nowhere to go. */}
+            {promosOn && (<>
             <SectionHeading style={{ marginTop: 26, marginBottom: 11 }}>Promo codes</SectionHeading>
-            {/* Promo codes persist, but no booking flow redeems them yet. */}
             <Text style={[t.bodySm, { color: c.txt3, marginBottom: 11 }]}>
-              Write your own code and the discount it carries. Codes are recorded in your promo list; they are not yet
-              redeemable in the app and do not change booking prices.
+              Write your own code and the discount it carries. Members enter it when they pay.
             </Text>
             <Row gap={10} style={{ alignItems: 'center' }}>
               <View style={{ flex: 1 }}>
@@ -828,7 +643,7 @@ export function CoachPackagesOverlay() {
                   <PromoCard
                     key={promo.id}
                     code={promo.code}
-                    sub={`${promo.pct}% recorded · not redeemable in the app`}
+                    sub={`${promo.pct}% off`}
                     onRemove={() => run(() => removePromo(promo.id), 'Could not remove that promo.')}
                     removeLabel={`Remove promo code ${promo.code}`}
                     disabled={busy}
@@ -836,6 +651,7 @@ export function CoachPackagesOverlay() {
                 ))
               )}
             </View>
+            </>)}
           </>
         )}
       </View>
@@ -868,82 +684,6 @@ function MoneyField({ value, onChange, label, placeholder }: {
       style={[t.label, { color: c.txt, backgroundColor: c.surface, borderColor: c.line, borderWidth: 1,
         borderRadius: 12, paddingHorizontal: 12, paddingVertical: 11, minHeight: 44 }]}
     />
-  );
-}
-
-function Stepper({ icon, label, onPress }: { icon: 'minus' | 'plus'; label: string; onPress: () => void }) {
-  const { c } = useTheme();
-  return (
-    <Pressable
-      onPress={onPress}
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      style={{
-        width: 32,
-        height: 32,
-        borderRadius: 10,
-        backgroundColor: c.surface2,
-        alignItems: 'center',
-        justifyContent: 'center',
-      }}
-    >
-      <Icon name={icon} size={14} color={c.txt2} />
-    </Pressable>
-  );
-}
-
-function PkgStepper({
-  value,
-  unit,
-  name,
-  accent,
-  disabled = false,
-  onMinus,
-  onPlus,
-}: {
-  value: string;
-  unit: string;
-  name: string;
-  accent?: boolean;
-  disabled?: boolean;
-  onMinus: () => void;
-  onPlus: () => void;
-}) {
-  const { c, t } = useTheme();
-  const box = {
-    width: 28,
-    height: 28,
-    borderRadius: 9,
-    backgroundColor: c.bg,
-    alignItems: 'center' as const,
-    justifyContent: 'center' as const,
-    opacity: disabled ? 0.5 : 1,
-  };
-  return (
-    <Row style={{ flex: 1, borderRadius: 12, backgroundColor: c.surface2, paddingHorizontal: 8, paddingVertical: 7 }} gap={0}>
-      <Pressable
-        onPress={disabled ? undefined : onMinus}
-        accessibilityRole="button"
-        accessibilityLabel={`Decrease ${unit} for ${name}`}
-        accessibilityState={{ disabled }}
-        style={box}
-      >
-        <Icon name="minus" size={12} color={c.txt2} />
-      </Pressable>
-      <View style={{ flex: 1, alignItems: 'center' }}>
-        <Text style={[t.priceSm, { color: accent ? c.accent : c.txt }]}>{value}</Text>
-        <Text style={[t.caption, { fontSize: 10, color: c.txt3 }]}>{unit}</Text>
-      </View>
-      <Pressable
-        onPress={disabled ? undefined : onPlus}
-        accessibilityRole="button"
-        accessibilityLabel={`Increase ${unit} for ${name}`}
-        accessibilityState={{ disabled }}
-        style={box}
-      >
-        <Icon name="plus" size={12} color={c.txt2} />
-      </Pressable>
-    </Row>
   );
 }
 

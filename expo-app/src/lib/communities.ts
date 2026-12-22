@@ -14,6 +14,7 @@ import { PickedAvatar } from './avatars';
 import { removeChatImage, signChatImages, uploadChatImage } from './chatMedia';
 import { screenImageQuietly, screenQuietly } from './gwin';
 import { cleanNote } from './availability';
+import { nextPosition } from './events';
 import { handlesFrom, SocialHandles } from './socialLinks';
 import { supabase } from './supabase';
 
@@ -242,7 +243,7 @@ const RANK: Record<Role, number> = { owner: 0, admin: 1, moderator: 2, member: 3
 /** Promote or demote. Admins only; the owner's row cannot be changed at all,
  *  which a trigger enforces regardless of what is sent. */
 export async function setMemberRole(
-  communityId: string, userId: string, role: Exclude<Role, 'owner'>,
+  communityId: string, userId: string, role: Role,
 ): Promise<void> {
   const { data, error } = await supabase
     .from('community_members')
@@ -415,7 +416,7 @@ export async function addPhoto(
       url,
       path,
       caption: cleanNote(caption) ?? null,
-      position: existing.length,
+      position: nextPosition(existing),
     })
     .select('id, url, path, caption, position')
     .single();
@@ -624,20 +625,18 @@ export async function fetchCommunityMessages(ref: string): Promise<CommunityMess
     .from('community_messages')
     .select('id, body, image_path, author_id, created_at, author:users!community_messages_author_id_fkey(name, avatar_url)')
     .eq('community_id', communityId)
-    // Oldest first: a thread reads downwards, and the newest belongs at the
-    // bottom where the composer is.
-    .order('created_at', { ascending: true })
-    // Enough history to scroll back through without pulling a year of it on
-    // every open.
+    // The newest 200, turned oldest first below: a thread reads downwards,
+    // and asking for the first 200 ever sent froze the chat at 200.
+    .order('created_at', { ascending: false })
     .limit(200);
   if (error) {
     if (isMissingTable(error)) { markCommunitySchemaMissing(); return []; }
     throw error;
   }
-  const rows = (data ?? []) as unknown as {
+  const rows = ([...(data ?? [])] as unknown as {
     id: string; body: string; image_path: string | null; author_id: string | null; created_at: string;
     author: { name: string; avatar_url: string | null } | null;
-  }[];
+  }[]).reverse();
   const signed = await signChatImages(rows.map((row) => row.image_path));
   return rows.map((row) => ({
     id: row.id,

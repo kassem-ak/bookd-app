@@ -5,7 +5,7 @@ import { PracticeBanner } from '../components/PracticeBanner';
 import { Button, Card, ErrorNote, Row, SectionHeading } from '../components/ui';
 import { formatCents } from '../lib/bookings';
 import { Earnings, earningsSummary, fetchMyPayments, fetchMyPayouts, listPaymentMethods, Payout } from '../lib/payments';
-import { useStore } from '../state/store';
+import { useOnReturn, useStore } from '../state/store';
 import { useTheme } from '../theme';
 
 const PAYOUT_LABEL: Record<Payout['status'], string> = {
@@ -33,6 +33,7 @@ export function EarningsOverlay() {
     }
   }, []);
   useEffect(() => { void load(); }, [load]);
+  useOnReturn(() => void load());
 
   const line = (label: string, cents: number, note: string) => (
     <Row style={{ justifyContent: 'space-between', paddingVertical: 8 }}>

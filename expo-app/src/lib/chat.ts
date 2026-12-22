@@ -44,6 +44,17 @@ export function isPersistedId(id: string | null | undefined): id is string {
 // Re-export so existing consumers that imported from './chat' still resolve.
 export { currentAppUserId } from './session';
 
+/** "14:32" today, "4 Oct" before that. A thread is read for what was said and
+ *  roughly when, not to the second. */
+export function messageTime(iso: string): string {
+  const at = new Date(iso);
+  if (Number.isNaN(at.getTime())) return '';
+  const sameDay = new Date().toDateString() === at.toDateString();
+  return sameDay
+    ? at.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+    : at.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+}
+
 // Timestamps arrive as ISO strings; the design shows a terse relative stamp
 // ("2m", "3h", "Yest") rather than a date, so keep the formatting next to the
 // data instead of duplicating it in each screen.
@@ -205,6 +216,18 @@ export async function fetchMessages(conversationId: string): Promise<ChatMessage
     .reverse();
 }
 
+/** A fresh page merged into the thread on screen, by id. The server's copy
+ *  wins; a message on screen that the page does not hold stays only if it is
+ *  newer than the page's oldest, which is a send the page has not caught. Comparing lengths instead
+ *  froze the thread once it passed a page. */
+export function mergeMessages(shown: ChatMessage[] | null, page: ChatMessage[]): ChatMessage[] {
+  if (!shown) return page;
+  const ids = new Set(page.map((m) => m.id));
+  const oldest = page[0]?.createdAt ?? '';
+  const kept = shown.filter((m) => !ids.has(m.id) && m.createdAt >= oldest);
+  return [...page, ...kept].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+}
+
 // Returns the stored row rather than the caller's draft so the bubble carries
 // the real id and server timestamp — an optimistic echo would duplicate on the
 // next refetch.
@@ -245,7 +268,9 @@ export async function sendMessage(
   };
 }
 
-/** Clears the unread badge. Only `last_read_at` is grantable, per db/hardening.sql. */
+/** Clears the unread badge. Only `last_read_at` is grantable, per db/hardening.sql.
+ *  The database stamps its own time over the phone's, and clears the
+ *  conversation's notifications. */
 export async function markConversationRead(conversationId: string) {
   const me = await currentAppUserId();
   const { error } = await supabase

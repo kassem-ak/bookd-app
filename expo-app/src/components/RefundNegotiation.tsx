@@ -3,14 +3,12 @@ import { Pressable, Text, TextInput, View } from 'react-native';
 import { Button, Row, VoltButton } from './ui';
 import { formatCents } from '../lib/bookings';
 import {
-  acceptRefund, fetchRefundOffers, offerRefund, PackageCancellation, RefundOffer, standingOffer,
+  acceptRefund, fetchRefundLimit, fetchRefundOffers, offerRefund, PackageCancellation, RefundOffer, standingOffer,
 } from '../lib/packages';
 import { money, parseMoney } from '../lib/pricing';
 import { analyticsErrorCode, track } from '../lib/analytics';
 import { errorMessage } from '../state/store';
 import { alpha, useTheme } from '../theme';
-import { usePaymentConfig } from './usePaymentConfig';
-import { paymentsOn } from '../lib/payments';
 
 // Settling on what comes back.
 //
@@ -30,7 +28,11 @@ export function RefundNegotiation({ request, suggestedCents, onSettled }: {
   onSettled: () => void;
 }) {
   const { c, t } = useTheme();
-  const takesPayment = paymentsOn(usePaymentConfig(), 'package');
+  // What BOOK'D holds for this pack, or null when it was paid directly. The
+  // copy follows the money that exists, not the setting: a pack bought before
+  // payments were on has nothing for BOOK'D to send back.
+  const [limit, setLimit] = useState<number | null>(null);
+  const takesPayment = limit !== null;
   const [offers, setOffers] = useState<RefundOffer[] | null>(null);
   const [amount, setAmount] = useState('');
   const [busy, setBusy] = useState(false);
@@ -39,12 +41,14 @@ export function RefundNegotiation({ request, suggestedCents, onSettled }: {
   const load = useCallback(async () => {
     setError(null);
     try {
-      const rows = await fetchRefundOffers(request.id);
+      const [rows, most] = await Promise.all([fetchRefundOffers(request.id), fetchRefundLimit(request.id)]);
       setOffers(rows);
+      setLimit(most);
       // The box follows the conversation: counter from what they asked, not
       // from a figure nobody has mentioned since the first message.
       const last = rows[rows.length - 1];
-      setAmount(money(last ? last.amountCents : suggestedCents));
+      const start = last ? last.amountCents : suggestedCents;
+      setAmount(money(most === null ? start : Math.min(start, most)));
     } catch (e) {
       setOffers([]);
       setError(errorMessage(e));
@@ -133,6 +137,10 @@ export function RefundNegotiation({ request, suggestedCents, onSettled }: {
               onPress={() => {
                 const cents = parseMoney(amount);
                 if (cents === null) { setError('Enter an amount like 120 or 0.'); return; }
+                if (limit !== null && cents > limit) {
+                  setError(`BOOK’D holds ${formatCents(limit)} for this pack, so the refund cannot be more than that.`);
+                  return;
+                }
                 void run(async () => {
                   await offerRefund(request.id, cents);
                   track('package_refund_offered');

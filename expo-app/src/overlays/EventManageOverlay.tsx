@@ -6,6 +6,8 @@ import {
   Avatar, Button, ConfirmSheet, Field, Icon, MicroBadge, Row, SectionHeading, VoltButton,
 } from '../components/ui';
 import { pickAvatar, PickedAvatar } from '../lib/avatars';
+import { paymentsOn } from '../lib/payments';
+import { usePaymentConfig } from '../components/usePaymentConfig';
 import {
   addEventPhoto, canInvite, EventDetail, EventPhoto, EventPrivacy, fetchEvent,
   fetchEventPhotos, fetchInvitations, feeLabel, INVITE_CHOICES, InvitePolicy, Invitation,
@@ -49,6 +51,7 @@ export function EventManageOverlay() {
   // Kept as the string the person typed. Parsing on every keystroke turns
   // "1" into 1 and then back into "1" while they are still typing "15".
   const [feeText, setFeeText] = useState('');
+  const takesFees = paymentsOn(usePaymentConfig(), 'event');
 
   const [dropping, setDropping] = useState<EventPhoto | null>(null);
   const [inviting, setInviting] = useState(false);
@@ -103,13 +106,19 @@ export function EventManageOverlay() {
 
   const pickPicture = (then: (picked: PickedAvatar) => Promise<void>) =>
     void (async () => {
-      const picked = await pickAvatar().catch(() => null);
+      // Cancelling returns null; a picture that is too big throws, and says so.
+      let picked: PickedAvatar | null = null;
+      try { picked = await pickAvatar({ quality: 0.7 }); } catch (e) { setError(errorMessage(e)); return; }
       if (!picked) return;
       await then(picked);
     })();
 
   if (!eventId) {
     return <MissingSubject title="Event" message="No event is open." onBack={s.closeOverlay} />;
+  }
+  // A failed read is not a deleted event: say so and offer another go.
+  if (!loading && !detail && error) {
+    return <MissingSubject title="Event" message={error} onBack={s.closeOverlay} onRetry={() => { setLoading(true); void load(); }} />;
   }
   if (!loading && !detail) {
     return <MissingSubject title="Event" message="This event is no longer listed." onBack={s.closeOverlay} />;
@@ -154,7 +163,8 @@ export function EventManageOverlay() {
       header={<OverlayHeader
         title="Event settings"
         subtitle={detail?.title}
-        onBack={() => { if (!busy) s.set('overlay', s.returnTo || 'communityProfile'); }}
+        dirty={dirty}
+        onBack={() => { if (!busy) s.closeOverlay(); }}
       />}
       bottomBar={
         <View style={{ padding: 16, backgroundColor: c.bg, borderTopColor: c.line, borderTopWidth: 1 }}>
@@ -188,11 +198,9 @@ export function EventManageOverlay() {
             await deleteEvent(detail!.id);
             setDeleting(false);
             // The store keeps its own copy of the event lists; without this
-            // the deleted event stays on the community page behind us.
+            // the deleted event stays on the community page behind us. It also
+            // closes every screen about the event, this one included.
             s.forgetEvent(detail!.id);
-            // The screen behind this one is an event that no longer exists.
-            s.set('overlay', s.returnTo || 'communityProfile');
-            s.set('eventId', '');
           } catch (e) {
             track('write_failed', { error_code: analyticsErrorCode(e) });
             setError(errorMessage(e));
@@ -276,7 +284,8 @@ export function EventManageOverlay() {
           onSelect={(key) => setInvitePolicy(key as InvitePolicy)}
         />
 
-        {/* ---- The price ---- */}
+        {/* ---- The price: only while the app can take the money ---- */}
+        {takesFees && <>
         <SectionHeading style={{ marginTop: 8 }}>Participation fee</SectionHeading>
         <Row gap={10} style={{ alignItems: 'center' }}>
           <Text style={[t.priceSm, { color: c.txt2 }]}>$</Text>
@@ -304,6 +313,7 @@ export function EventManageOverlay() {
             with them.
           </Text>
         )}
+        </>}
 
         {/* ---- Pictures ---- */}
         <SectionHeading style={{ marginTop: 8 }}>Cover picture</SectionHeading>

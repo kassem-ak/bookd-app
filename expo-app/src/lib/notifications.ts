@@ -3,6 +3,8 @@
 // they are read and written directly rather than through an RPC.
 import { currentAppUserId, isPersistedId, relativeWhen } from './chat';
 import { supabase } from './supabase';
+import { EventItem } from '../state/models';
+import { useStore } from '../state/store';
 
 /** Mirrors the `notif_type` enum in db/schema.sql. */
 export type NotificationType =
@@ -10,7 +12,18 @@ export type NotificationType =
   | 'daily_plan'
   | 'booking'
   | 'partner_nearby'
-  | 'system';
+  | 'system'
+  | 'follow_activity'
+  | 'partner_session'
+  | 'message';
+
+/** What a tap opens. Written by the database triggers as `{kind, id}`; a
+ *  message row also carries `conversation_id` from before. */
+export type NotificationTarget = {
+  kind?: string;
+  id?: string;
+  conversation_id?: string;
+};
 
 export type AppNotification = {
   id: string;
@@ -20,6 +33,7 @@ export type AppNotification = {
   read: boolean;
   createdAt: string;
   whenLabel: string;
+  data: NotificationTarget | null;
 };
 
 type NotificationRow = {
@@ -29,6 +43,7 @@ type NotificationRow = {
   body: string | null;
   read: boolean;
   created_at: string;
+  data: NotificationTarget | null;
 };
 
 const INBOX_PAGE = 50;
@@ -39,7 +54,7 @@ export async function fetchNotifications(limit = INBOX_PAGE): Promise<AppNotific
   // read, and filtering again would only duplicate it.
   const { data, error } = await supabase
     .from('notifications')
-    .select('id, type, title, body, read, created_at')
+    .select('id, type, title, body, read, created_at, data')
     .order('created_at', { ascending: false })
     .limit(limit);
   if (error) throw error;
@@ -51,6 +66,7 @@ export async function fetchNotifications(limit = INBOX_PAGE): Promise<AppNotific
     read: n.read,
     createdAt: n.created_at,
     whenLabel: relativeWhen(n.created_at),
+    data: n.data && typeof n.data === 'object' ? n.data : null,
   }));
 }
 
@@ -71,6 +87,75 @@ export async function markAllNotificationsRead() {
     .eq('user_id', me)
     .eq('read', false);
   if (error) throw error;
+}
+
+/** The screen a notification is about, or null when it is about nothing that
+ *  opens. Pure, so the list and a push agree on where a tap goes. */
+export function notificationScreen(
+  type: string | undefined, data: NotificationTarget | null | undefined,
+): { overlay: string; id?: string } | null {
+  const id = data?.id ?? data?.conversation_id;
+  switch (data?.kind ?? (data?.conversation_id ? 'conversation' : undefined)) {
+    case 'conversation': return id ? { overlay: 'conversation', id } : null;
+    case 'event': return id ? { overlay: 'event', id } : null;
+    case 'community': return id ? { overlay: 'communityProfile', id } : null;
+    case 'community_chat': return id ? { overlay: 'communityChat', id } : null;
+    case 'community_requests': return id ? { overlay: 'editCommunity', id } : null;
+    default: break;
+  }
+  // Booking rows carry no ids yet; their list is the nearest true answer.
+  if (type === 'booking' || type === 'partner_session') return { overlay: 'bookings' };
+  return null;
+}
+
+/** An event the lists have not loaded: from a push, or after it scrolled off. */
+async function loadEvent(id: string): Promise<boolean> {
+  const s = useStore.getState();
+  if (s.allEvents().some((event) => event.id === id)) return true;
+  const { data } = await supabase
+    .from('events')
+    .select('id, community_id, subgroup_id, type, title, when_label, location, attendees_count, community:communities(slug), host:users!events_host_id_fkey(name)')
+    .eq('id', id).maybeSingle();
+  if (!data) return false;
+  const row = data as unknown as {
+    id: string; community_id: string; subgroup_id: string | null; type: string; title: string;
+    when_label: string | null; location: string | null; attendees_count: number | null;
+    community: { slug: string } | null; host: { name: string } | null;
+  };
+  const event: EventItem = {
+    id: row.id,
+    communityId: row.community?.slug ?? row.community_id,
+    subId: row.subgroup_id,
+    type: row.type === 'event' ? 'Event' : 'Meetup',
+    title: row.title,
+    whenLabel: row.when_label ?? 'Upcoming',
+    loc: row.location ?? 'TBD',
+    attendees: row.attendees_count ?? 0,
+    host: row.host?.name ?? '',
+  };
+  useStore.setState((state) => ({ remoteEvents: [...state.remoteEvents, event] }));
+  return true;
+}
+
+/** Open what a notification is about and mark it read. Used by the inbox and
+ *  by a tapped push, so both lead to the same page. */
+export async function openNotification(
+  row: { id?: string; type?: string; read?: boolean; data?: NotificationTarget | null },
+): Promise<void> {
+  if (row.id && !row.read) await markNotificationRead(row.id).catch(() => {});
+  const target = notificationScreen(row.type, row.data);
+  if (!target) return;
+  const s = useStore.getState();
+  switch (target.overlay) {
+    case 'conversation': s.openChat(target.id!); return;
+    case 'event':
+      // Gone or hidden: the event page says it is no longer listed.
+      await loadEvent(target.id!).catch(() => false);
+      useStore.getState().openEvent(target.id!);
+      return;
+    case 'bookings': s.openBookings(); return;
+    default: s.openOverlay(target.overlay, { communityId: target.id! });
+  }
 }
 
 /** Drives the tab-bar dot. Uses a HEAD count so no rows cross the wire. */

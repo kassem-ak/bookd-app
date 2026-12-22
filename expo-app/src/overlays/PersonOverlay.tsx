@@ -7,20 +7,22 @@ import { MissingSubject, OverlayHeader, OverlayScaffold } from '../components/Ov
 import {
   Avatar, Button, Card, ConfirmSheet, Icon, IconButton, Row, SectionHeading, Stars, VoltButton,
 } from '../components/ui';
-import { coachPackageOptions, initials, Person, personMeta } from '../state/models';
+import { coachPackageOptions, initials, personMeta } from '../state/models';
 import { Certification, fetchCertifications } from '../lib/coaching';
 import { fetchSocialHandles, hasAnyHandle, NO_SOCIALS, SocialHandles } from '../lib/socialLinks';
 import { blackoutLabel, DayGroup, fetchBlackouts, groupWeek, periodLabel } from '../lib/availability';
-import { fetchCoachAvailability, fetchPerson } from '../lib/queries';
+import { fetchCoachAvailability } from '../lib/queries';
 import { startConversation } from '../lib/chat';
+import { share } from '../lib/links';
 import { analyticsErrorCode, track } from '../lib/analytics';
-import { useStore } from '../state/store';
+import { stillHere, useOnReturn, useStore } from '../state/store';
 import { alpha, useTheme } from '../theme';
 
 export function PersonOverlay() {
   const { c, t } = useTheme();
   const s = useStore();
   const [messaging, setMessaging] = useState(false);
+  const [copied, setCopied] = useState(false);
   const [blocking, setBlocking] = useState(false);
 
   // The people list is a browsing list, not a directory: it is sorted and
@@ -28,22 +30,10 @@ export function PersonOverlay() {
   // and `withoutMe` takes you out of it on purpose. Anything that opens a
   // profile by id from somewhere else -- a community member, your own Profile
   // card -- therefore found nothing here and got "no longer available" for
-  // somebody who plainly exists. Fall through to reading the one row.
-  const stored = s.personById(s.openId);
-  const [fetched, setFetched] = useState<Person | null>(null);
-  const [looking, setLooking] = useState(false);
-  const wanted = s.openId;
-  useEffect(() => {
-    if (!wanted || stored) { setFetched(null); setLooking(false); return; }
-    let active = true;
-    setLooking(true);
-    fetchPerson(wanted)
-      .then((found) => { if (active) setFetched(found); })
-      .catch(() => { if (active) setFetched(null); })
-      .finally(() => { if (active) setLooking(false); });
-    return () => { active = false; };
-  }, [wanted, stored]);
-  const p = stored ?? fetched;
+  // somebody who plainly exists. The OverlayStack reads the one row for every
+  // screen about a person, and the store keeps it, so booking, training with
+  // or reporting them finds them too.
+  const p = s.personById(s.openId);
 
   // EVERY hook runs before the missing-person return below. Root replaces the
   // people list on refresh, so `p` can go from defined to undefined while this
@@ -61,6 +51,8 @@ export function PersonOverlay() {
   const [hours, setHours] = useState<DayGroup[] | null>(null);
   const [daysOff, setDaysOff] = useState<string[]>([]);
   const coachId = p?.isCoach ? p.id : null;
+  const [visit, setVisit] = useState(0);
+  useOnReturn(() => setVisit(visit + 1));
   useEffect(() => {
     if (!coachId) { setCerts([]); setHours(null); setDaysOff([]); return; }
     let active = true;
@@ -77,7 +69,7 @@ export function PersonOverlay() {
       .then((dates) => { if (active) setDaysOff(dates); })
       .catch(() => { if (active) setDaysOff([]); });
     return () => { active = false; };
-  }, [coachId]);
+  }, [coachId, visit]);
 
   // Everyone has these, not only coaches, so this one is keyed on the person
   // rather than on coachId -- and it fails to nothing for the same reason the
@@ -90,13 +82,13 @@ export function PersonOverlay() {
       .then((found) => { if (active) setSocials(found); })
       .catch(() => { if (active) setSocials(NO_SOCIALS); });
     return () => { active = false; };
-  }, [personId]);
+  }, [personId, visit]);
 
   if (!p) {
     return (
       <MissingSubject
         title="Profile"
-        message={looking ? 'Loading…' : 'This profile is no longer available.'}
+        message="This profile is no longer available."
         onBack={s.closeOverlay}
       />
     );
@@ -111,8 +103,11 @@ export function PersonOverlay() {
   // start_conversation reuses an existing thread, so tapping twice is safe.
   const message = async () => {
     setMessaging(true);
+    const here = stillHere();
     try {
-      s.openChat(await startConversation(p.id));
+      const chat = await startConversation(p.id);
+      // They may have closed this page while it was asking.
+      if (here()) s.openChat(chat);
       track('conversation_started_from_profile');
     } catch (error) {
       track('write_failed', { error_code: analyticsErrorCode(error) });
@@ -124,6 +119,15 @@ export function PersonOverlay() {
   const blocked = s.blockedIds.includes(p.id);
   const following = s.followedIds.includes(p.id);
   const packageOptions = coachPackageOptions(p);
+  const shareButton = (
+    <IconButton
+      icon="share-2"
+      accessibilityLabel={copied ? 'Link copied' : `Share ${self ? 'your' : `${p.name}'s`} profile`}
+      onPress={() => {
+        void share('person', p.id, p.name).then((how) => setCopied(how === 'copied')).catch(() => {});
+      }}
+    />
+  );
   const metrics = (p.isCoach
     ? [[Number(p.sessions) > 0 ? p.sessions : '', 'Sessions'], [p.reply === 'Not provided' ? '' : p.reply, 'Replies']]
     : [[p.level, 'Level']]
@@ -134,13 +138,17 @@ export function PersonOverlay() {
         title={self ? 'Your profile' : p.isCoach ? 'Coach' : 'Training partner'}
         onBack={s.closeOverlay}
         trailing={self ? (
+        <Row gap={14} style={{ alignItems: 'center' }}>
+          {shareButton}
           <IconButton
             icon="edit-2"
             accessibilityLabel="Edit your profile"
             onPress={() => s.set('overlay', 'editProfile')}
           />
+        </Row>
         ) : (
         <Row gap={14} style={{ alignItems: 'center' }}>
+          {shareButton}
           {/* Blocking someone removes the follow server-side, so offering to
               follow them here would be offering something the database
               refuses. */}
@@ -158,7 +166,7 @@ export function PersonOverlay() {
               busy={s.writeBusy === `follow:${p.id}`}
               confirm={{
                 title: `Stop following ${p.name}?`,
-                body: 'Their sessions and events stop showing up in your feed. You can follow them again any time.',
+                body: 'You will not be told when they add an event. You can follow them again any time.',
                 confirmLabel: 'Stop following',
               }}
               onPress={() => void s.toggleFollow(p.id)}
@@ -171,15 +179,15 @@ export function PersonOverlay() {
               onPress={() => void s.toggleFollow(p.id)}
             />
           ))}
-          <IconButton
+          {!blocked && <IconButton
             icon="message-square"
             accessibilityLabel={`Message ${p.name}`}
             enabled={!messaging}
             onPress={message}
-          />
+          />}
         </Row>
         )} />}
-      bottomBar={self ? undefined : (
+      bottomBar={self || blocked ? undefined : (
         <View style={{ backgroundColor: c.bg, borderTopColor: c.line, borderTopWidth: 1, padding: 16 }}>
           {/* No price on the Book button. It quoted the per-session rate, which
               is only one of the things a session can cost -- a package makes it
@@ -216,7 +224,7 @@ export function PersonOverlay() {
             {p.isCoach && p.reviews > 0 && <Row gap={5} style={{ marginTop: 5 }}>
               <Stars value={1} />
               <Text style={[t.labelSm, { color: c.txt }]}>{p.rating.toFixed(1)}</Text>
-              <Text style={[t.caption, { color: c.txt3 }]}>({p.reviews} reviews)</Text>
+              <Text style={[t.caption, { color: c.txt3 }]}>({p.reviews} {p.reviews === 1 ? 'review' : 'reviews'})</Text>
             </Row>}
           </View>
         </Row>
@@ -306,7 +314,9 @@ export function PersonOverlay() {
               {packageOptions.map((pkg) => (
                 <Card key={pkg.packageId ?? pkg.name} style={{ padding: 14 }}>
                   <Row style={{ justifyContent: 'space-between' }}>
-                    <View>
+                    {/* Takes the room the price leaves, so a long note wraps
+                        instead of pushing the price off the card. */}
+                    <View style={{ flex: 1, paddingRight: 10 }}>
                       <Text style={[t.name, { color: c.txt }]}>{pkg.name}</Text>
                       <Text style={[t.bodySm, { color: c.txt2, marginTop: 1 }]}>{pkg.note}</Text>
                     </View>
@@ -353,7 +363,7 @@ export function PersonOverlay() {
         <ConfirmSheet
           visible={blocking}
           title={`Block ${p.name}?`}
-          body="They will not be able to message you or book you, and you will stop following each other. You can undo this in Safety."
+          body="They will not be able to message you or book you, and you will stop following each other. You can undo this in Profile, Blocked people."
           confirmLabel="Block them"
           confirmIcon="slash"
           busy={s.writeBusy === 'block'}

@@ -11,7 +11,7 @@ const { test } = require('node:test');
 const { runInNewContext } = require('node:vm');
 const ts = require('typescript');
 
-function load() {
+function load(answer = { data: null, error: null }) {
   const filename = join(__dirname, '../src/lib/bookings.ts');
   const code = ts.transpileModule(readFileSync(filename, 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -19,7 +19,7 @@ function load() {
   const exports = {};
   const calls = [];
   const supabase = {
-    rpc: async (name, args) => { calls.push({ name, args }); return { data: null, error: null }; },
+    rpc: async (name, args) => { calls.push({ name, args }); return answer; },
   };
   runInNewContext(code, {
     exports,
@@ -29,6 +29,7 @@ function load() {
       : id === './schema' ? {
         fulfilmentSchemaReady: () => true, markFulfilmentSchemaMissing: () => {},
         ratingsSchemaReady: () => true, markRatingsSchemaMissing: () => {},
+        isMissingFunction: (e) => e?.code === 'PGRST202' || e?.code === '42883',
       }
       : {}),
     Date, JSON, Number, Math, Array, Object, String, Promise, Set, Map,
@@ -247,4 +248,25 @@ test('booking a package with somebody else is unaffected', async () => {
   const h = packagesModule('me');
   await h.module.bookPackageSessions('coach', 'pk1', [{ at: '2026-09-22T10:00:00Z', label: '10:00 AM' }]);
   assert.equal(h.calls.filter((c) => c.n === 'book_package_sessions').length, 1);
+});
+
+test('a reschedule sends the booking, the Beirut instant and the label', async () => {
+  const { module, calls } = load();
+  await module.rescheduleSession('b1', '2026-09-23T07:00:00.000Z', '10:00 AM');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{
+    name: 'reschedule_session',
+    args: { p_booking: 'b1', p_at: '2026-09-23T07:00:00.000Z', p_label: '10:00 AM' },
+  }]);
+});
+
+test('a function the database does not have yet reads as a sentence, not a code', async () => {
+  const { module } = load({ data: null, error: { code: 'PGRST202', message: 'Could not find the function' } });
+  await assert.rejects(module.sessionDidNotHappen('b1'), { message: module.NEEDS_UPDATE });
+  await assert.rejects(module.rescheduleSession('b1', 'x', 'y'), { message: module.NEEDS_UPDATE });
+});
+
+test("the server's own refusal comes through unchanged", async () => {
+  const refusal = { code: 'P0001', message: 'That session has not started yet. Cancel it instead.' };
+  const { module } = load({ data: null, error: refusal });
+  await assert.rejects(module.sessionDidNotHappen('b1'), (e) => e === refusal);
 });

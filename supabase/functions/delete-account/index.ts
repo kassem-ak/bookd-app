@@ -5,22 +5,19 @@ import { createClient } from "jsr:@supabase/supabase-js@2";
 // require this wherever an app lets people create an account.
 //
 // It anonymises rather than hard-deletes, on purpose. public.users is the
-// parent of 13 NO ACTION foreign keys -- events, reports, safety flags,
-// accounting history, community memberships -- so a DELETE would simply fail
-// for anyone who has used the app. It would also destroy the other side of
-// shared records: a coach's booking and payout history is their business
-// record, not only the client's.
+// parent of many NO ACTION foreign keys -- events, reports, safety flags,
+// accounting history -- so a DELETE would fail for anyone who has used the app,
+// and would destroy the other side of shared records: a coach's booking history
+// is their business record, not only the client's.
 //
-// So: strip every identifying field, delete the rows that are personal to the
-// account alone, detach the auth link, then remove the auth user so the
-// credentials can never sign in again.
+// The database part is one function, public.delete_account_data, so it happens
+// whole or not at all (db/migrations/2026-12-20_delete_account_data.sql). It
+// refuses while something is still owed, and that refusal is shown as it is.
+// Then the stored files go, which SQL cannot remove, and last the auth user, so
+// the credentials can never sign in again.
 //
-// The auth_id FK is ON DELETE CASCADE, so the detach has to happen before the
-// auth user is removed -- otherwise the delete cascades into public.users and
-// is rejected by those NO ACTION children.
-//
-// `initials` is a generated column derived from `name`; it regenerates itself
-// and must not appear in the update.
+// Every step can run again. After a failure part-way the person is still signed
+// in and can retry: the files are found by auth id, not through public.users.
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -57,51 +54,24 @@ Deno.serve(async (req: Request) => {
 
   const admin = createClient(url, serviceKey, { auth: { persistSession: false } });
 
-  const { data: rows, error: lookupErr } = await admin
-    .from("users").select("id").eq("auth_id", authId).limit(1);
-  if (lookupErr) return json({ error: lookupErr.message }, 500);
-  const appUserId = rows?.[0]?.id as string | undefined;
-
-  if (appUserId) {
-    // 1. Rows that belong to this account alone and carry personal detail.
-    //    calendar_integrations holds OAuth tokens and must not linger.
-    const personal: Array<[string, string]> = [
-      ["calendar_integrations", "user_id"],
-      // A routing address for notifications. Left behind, a deleted account's
-      // phone keeps buzzing.
-      ["push_tokens", "user_id"],
-      ["notification_prefs", "user_id"],
-      ["profile_tags", "user_id"],
-      ["user_goals", "user_id"],
-      ["partner_profiles", "user_id"],
-      ["loyalty_ledger", "user_id"],
-      ["loyalty_accounts", "user_id"],
-      ["coach_availability", "coach_id"],
-      ["certifications", "coach_id"],
-      ["conversation_participants", "user_id"],
-    ];
-    for (const [table, column] of personal) {
-      const { error } = await admin.from(table).delete().eq(column, appUserId);
-      if (error) return json({ error: `${table}: ${error.message}` }, 500);
-    }
-
-    // 2. Strip identity, and detach before the auth user goes.
-    const { error: anonErr } = await admin.from("users").update({
-      name: "Deleted account",
-      email: null,
-      phone: null,
-      avatar_url: null,
-      city: null,
-      location: null,
-      deleted_at: new Date().toISOString(),
-      auth_id: null,
-    }).eq("id", appUserId);
-    if (anonErr) return json({ error: anonErr.message }, 500);
+  const { data: result, error: dataErr } = await admin.rpc("delete_account_data", { p_auth: authId });
+  if (dataErr) {
+    // P0001 is a refusal written for the person: a session still booked, a
+    // payment not settled.
+    return json({ error: dataErr.message }, dataErr.code === "P0001" ? 409 : 500);
   }
 
-  // 3. Remove the credentials. After this the account cannot sign in again.
+  const files = ((result as { files?: { bucket: string; path: string }[] })?.files ?? []);
+  for (const bucket of ["avatars", "certificates", "chat-media"]) {
+    const paths = files.filter((file) => file.bucket === bucket).map((file) => file.path);
+    if (paths.length === 0) continue;
+    const { error } = await admin.storage.from(bucket).remove(paths);
+    if (error) return json({ error: "Your photos could not all be removed. Try again." }, 500);
+  }
+
+  // Remove the credentials. After this the account cannot sign in again.
   const { error: delErr } = await admin.auth.admin.deleteUser(authId);
   if (delErr) return json({ error: delErr.message }, 500);
 
-  return json({ deleted: true, anonymised_app_user: appUserId ?? null });
+  return json({ deleted: true });
 });

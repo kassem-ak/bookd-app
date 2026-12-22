@@ -14,6 +14,7 @@ import {
   searchPlaces,
 } from '../lib/events';
 import { DatePickerSheet } from '../components/DatePickerSheet';
+import { dayLabel } from '../lib/calendarGrid';
 import { fetchAwaitingPayment, paymentsOn } from '../lib/payments';
 import { isMeetup } from '../state/models';
 import * as D from '../state/sampleData';
@@ -457,12 +458,6 @@ function EventForm({ blocked, blockedCopy, manager = false }: { blocked: boolean
       {blocked && <Text style={[t.caption, { color: c.danger, marginTop: 8 }]}>{blockedCopy}</Text>}
     </View>
   );
-}
-
-/** "Sat 4 Jan" for a yyyy-mm-dd day. */
-function dayLabel(key: string) {
-  const [year, month, day] = key.split('-').map(Number);
-  return new Date(year, month - 1, day).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
 }
 
 /** Typed text, with Google's places offered underneath when search is set up.

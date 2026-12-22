@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Image, Pressable, Text, TextInput, View } from 'react-native';
+import { DatePickerSheet } from '../components/DatePickerSheet';
 import { ConfirmIconButton } from '../components/ItemMenu';
 import { MissingSubject, OverlayHeader, OverlayScaffold } from '../components/Overlay';
 import {
-  Avatar, Button, ConfirmSheet, Field, Icon, MicroBadge, Row, SectionHeading, VoltButton,
+  Avatar, Button, Chip, ConfirmSheet, Field, Icon, MicroBadge, Row, SectionHeading, VoltButton,
 } from '../components/ui';
+import { beirutInstant, beirutParts, dayLabel } from '../lib/calendarGrid';
+import { slotDefs } from '../state/sampleData';
 import { pickAvatar, PickedAvatar } from '../lib/avatars';
 import { paymentsOn } from '../lib/payments';
 import { usePaymentConfig } from '../components/usePaymentConfig';
@@ -44,6 +47,10 @@ export function EventManageOverlay() {
   // rest of the screen thinks the event is called.
   const [title, setTitle] = useState('');
   const [whenLabel, setWhenLabel] = useState('');
+  // A dated event is moved by its day and time; the server writes the label.
+  const [day, setDay] = useState('');
+  const [time, setTime] = useState('');
+  const [pickingDay, setPickingDay] = useState(false);
   const [location, setLocation] = useState('');
   const [description, setDescription] = useState('');
   const [privacy, setPrivacy] = useState<EventPrivacy>('public');
@@ -71,6 +78,9 @@ export function EventManageOverlay() {
       if (!found) { setPhotos([]); setInvites([]); return; }
       setTitle(found.title);
       setWhenLabel(found.whenLabel);
+      const parts = found.startsAt ? beirutParts(found.startsAt) : null;
+      setDay(parts?.date ?? '');
+      setTime(parts?.time ?? '');
       setLocation(found.location);
       setDescription(found.description);
       setPrivacy(found.privacy);
@@ -138,7 +148,9 @@ export function EventManageOverlay() {
   const feeBroken = feeText.trim() !== '' && (!Number.isFinite(feeCents) || feeCents < 0);
   const blocked = isExplicit(title) || isExplicit(description);
 
-  const dirty = detail !== null && (
+  const startsAt = detail?.startsAt && day && time ? beirutInstant(day, time) : null;
+  const moved = startsAt !== null && Date.parse(startsAt) !== Date.parse(detail!.startsAt!);
+  const dirty = detail !== null && (moved ||
     title !== detail.title || whenLabel !== detail.whenLabel || location !== detail.location
     || description !== detail.description || privacy !== detail.privacy
     || invitePolicy !== detail.invitePolicy || feeCents !== detail.feeCents
@@ -148,7 +160,10 @@ export function EventManageOverlay() {
     if (!detail) return;
     const changes: Parameters<typeof updateEvent>[1] = {};
     if (title !== detail.title) changes.title = title;
-    if (whenLabel !== detail.whenLabel) changes.whenLabel = whenLabel;
+    if (moved) {
+      if (Date.parse(startsAt!) <= Date.now()) throw new Error('Choose a time that has not passed yet.');
+      changes.startsAt = startsAt;
+    } else if (!detail.startsAt && whenLabel !== detail.whenLabel) changes.whenLabel = whenLabel;
     if (location !== detail.location) changes.location = location;
     if (description !== detail.description) changes.description = description;
     if (privacy !== detail.privacy) changes.privacy = privacy;
@@ -249,7 +264,21 @@ export function EventManageOverlay() {
         <Field value={title} onChange={setTitle} placeholder="What is happening" label="Event title" />
 
         <SectionHeading>When</SectionHeading>
-        <Field value={whenLabel} onChange={setWhenLabel} placeholder="SAT 04 OCT · 9:00 AM" label="When it happens" />
+        {detail?.startsAt ? (
+          <>
+            <Button label={day ? dayLabel(day) : 'Choose a day'} icon="calendar" full onPress={() => setPickingDay(true)}
+              accessibilityLabel={day ? `Day: ${dayLabel(day)}. Change it` : 'Choose a day'} />
+            <DatePickerSheet visible={pickingDay} title="Which day?" confirmLabel="Use this day"
+              onClose={() => setPickingDay(false)} onConfirm={(d) => { setDay(d); setPickingDay(false); }} />
+            <Row style={{ flexWrap: 'wrap' }} gap={8}>
+              {(slotDefs.includes(time) ? slotDefs : [...slotDefs, time]).map((slot) => (
+                <Chip key={slot} label={slot} active={time === slot} onPress={() => setTime(slot)} />
+              ))}
+            </Row>
+          </>
+        ) : (
+          <Field value={whenLabel} onChange={setWhenLabel} placeholder="SAT 04 OCT · 9:00 AM" label="When it happens" />
+        )}
 
         <SectionHeading>Where</SectionHeading>
         <Field value={location} onChange={setLocation} placeholder="Where to meet" label="Where it happens" />
